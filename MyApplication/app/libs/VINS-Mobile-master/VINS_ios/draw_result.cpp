@@ -1017,33 +1017,11 @@ DrawResult::Reprojection(cv::Mat &result, vector<Vector3f> &point_cloud, const M
         cv::putText(result, "Z", pt2, 0, 0.5, cvScalar(100, 100, 100));
 
         //draw grid
+        // Removed: the grid was drawn at a fixed 8x8 m patch around the world
+        // origin while the trajectory renders around the latest position, so it
+        // sat off to one side and shrank once the virtual camera pulled back for
+        // a wider view. It carried no scale information the user needed.
         {
-            float dis = 1.0;
-            int line_num = 9;
-            vector<pair<Vector3f, Vector3f>> grid_space;
-            vector<pair<Point2f, Point2f>> grid_plane;
-            Vector3f origin_grid;
-            origin_grid << -dis * (line_num / 2),
-                    -dis * (line_num / 2),
-                    0;
-            for (int i = 0; i < line_num; i++) {
-                pair<Vector3f, Vector3f> tmp_Pts;
-                tmp_Pts.first = origin_grid + Vector3f(dis * i, 0, 0);
-                tmp_Pts.second = origin_grid + Vector3f(dis * i, dis * (line_num - 1), 0);
-                grid_space.push_back(tmp_Pts);
-
-                tmp_Pts.first = origin_grid + Vector3f(0, dis * i, 0);
-                tmp_Pts.second = origin_grid + Vector3f(dis * (line_num - 1), dis * i, 0);
-                grid_space.push_back(tmp_Pts);
-            }
-            for (auto it : grid_space) {
-                cv::Point2f pts;
-                pts = World2VirturCam(it.first, depth_marker);
-
-                cv::Point2f pts2;
-                pts2 = World2VirturCam(it.second, depth_marker);
-                cv::line(result, pts, pts2, cvScalar(180, 180, 180), 1, 8, 0);
-            }
         }
     }
     //draw camera
