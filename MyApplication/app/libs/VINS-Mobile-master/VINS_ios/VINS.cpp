@@ -13,8 +13,13 @@
 
 #define printf(...) __android_log_print(ANDROID_LOG_DEBUG, "VINS.hpp", __VA_ARGS__);
 
-// 开启回环检测 或者 gps全局优化，最好二者选其一
-bool LOOP_CLOSURE = false;
+// Loop closure. Upstream gates this behind a UI button whose only Android
+// hook lived in the dead nativelib.cpp (Java_com_thkoeln_..._VinsJNI_*), so the
+// feature never actually turned on: viewDidLoad starts the loop and global
+// pose-graph threads only when this is true, and it was always false. Enable
+// it unconditionally so a revisited place snaps the trajectory back onto the
+// earlier path instead of drifting open-endedly.
+bool LOOP_CLOSURE = true;
 // Local VINS must remain usable before GPS has produced a global alignment.
 bool GLOBAL_OPTIMISE = true;
 
