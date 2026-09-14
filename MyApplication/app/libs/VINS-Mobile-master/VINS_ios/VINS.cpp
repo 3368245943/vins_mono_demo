@@ -638,6 +638,10 @@ void VINS::solve_ceres(int buf_num) {
     options.linear_solver_type = ceres::DENSE_SCHUR;
     options.num_threads = 1;
     options.trust_region_strategy_type = ceres::DOGLEG;
+    // Upstream leaves this at its default (false); this port sets it to true.
+    // Switching it to false was tried and looked worse, but that run also had
+    // the camera stuck at a fixed exposure that overexposed the image, so the
+    // comparison is confounded and does not settle the question. Left at true.
     options.use_explicit_schur_complement = true;
     options.minimizer_progress_to_stdout = false;
     const bool is_initial_optimization = solver_flag == INITIAL;
@@ -645,12 +649,14 @@ void VINS::solve_ceres(int buf_num) {
     //options.use_nonmonotonic_steps = true;
     if (is_initial_optimization)
         options.max_solver_time_in_seconds = 1.0;
-    else if (buf_num < 2)
-        options.max_solver_time_in_seconds = SOLVER_TIME;
-    else if (buf_num < 4)
-        options.max_solver_time_in_seconds = SOLVER_TIME * 2.0 / 3.0;
     else
-        options.max_solver_time_in_seconds = SOLVER_TIME / 2.0;
+        // Upstream VINS-Mono gives the tracker the full SOLVER_TIME. This port
+        // halved it for buf_num >= 4, which cut the solver off before it
+        // converged: 83% of solves hit the 30 ms wall and 57.6% reported
+        // NO_CONVERGENCE, so the result depended on where the solve was
+        // truncated rather than on the measurements. That is what made a
+        // repeated rotation produce a different trajectory every time.
+        options.max_solver_time_in_seconds = SOLVER_TIME;
 
     ceres::Solver::Summary summary;
     //TE(prepare_solver);
