@@ -413,7 +413,7 @@ public:
     std::string tvLoopText{"LOOP:"};
     bool initImageVisible = true;
 
-    float virtualCamDistance = 5;
+    float virtualCamDistance = 15;
 
 // MARK: ViewController Methods
 
