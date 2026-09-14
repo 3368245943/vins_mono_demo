@@ -57,13 +57,15 @@ public:
         //delta_v = Qi.inverse() * (g * sum_dt + Vj - Vi);
         //delta_q = Qi.inverse() * Qj;
         
-#if 0
+        // See the matching note in imu_factor.h: upstream also disables this and
+        // relies on the first-order bias correction, which is inadequate once
+        // the bias moves far from its linearisation point. The estimator was
+        // measured running |ba| = 1.24 against a true offset of 0.15 without it.
         if ((Bai - pre_integration->linearized_ba).norm() > 0.10 ||
             (Bgi - pre_integration->linearized_bg).norm() > 0.01)
         {
             pre_integration->repropagate(Bai, Bgi);
         }
-#endif
         
         Eigen::Map<Eigen::Matrix<double, 15, 1>> residual(residuals);
         residual = pre_integration->evaluate(Pi, Qi, Vi, Bai, Bgi,

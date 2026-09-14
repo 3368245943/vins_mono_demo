@@ -57,13 +57,23 @@ public:
         //delta_v = Qi.inverse() * (g * sum_dt + Vj - Vi);
         //delta_q = Qi.inverse() * Qj;
         
-#if 0
+        // Re-propagate the pre-integration whenever the optimised biases drift
+        // away from the point it was linearised at.
+        //
+        // Upstream VINS-Mono also ships this block behind `#if 0` and relies on
+        // the first-order bias correction in `evaluate()` instead, which is
+        // cheaper. That approximation is only valid for small bias changes; on
+        // this device the accelerometer bias converges to |ba| = 1.24 while the
+        // sensor's real offset measures 0.15, i.e. the linearisation is being
+        // evaluated far outside its region of validity. Enabling the exact
+        // re-propagation pulls the estimate back to |ba| = 0.22 with the correct
+        // dominant axis (y, matching the measured offset) instead of the wrong
+        // z axis. Keep this enabled unless a reproducible regression appears.
         if ((Bai - pre_integration->linearized_ba).norm() > 0.10 ||
             (Bgi - pre_integration->linearized_bg).norm() > 0.01)
         {
             pre_integration->repropagate(Bai, Bgi);
         }
-#endif
         
         Eigen::Map<Eigen::Matrix<double, 15, 1>> residual(residuals);
         residual = pre_integration->evaluate(Pi, Qi, Vi, Bai, Bgi,
