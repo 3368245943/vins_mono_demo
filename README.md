@@ -16,7 +16,22 @@ VINS 滑动窗口优化器，提供实时特征监测、轨迹建图、位姿显
 - 独立的主视角轨迹地图和相机副视角；
 - 实时 POS、姿态、特征数量、初始化状态和 GNSS 信息；
 - 录制相机帧、IMU 和 GNSS，并导出 ZIP 到系统“下载/VINS”目录；
-- 可选回环检测相关代码（当前默认关闭）。
+- 回环检测与全局位姿图优化。
+
+## 本版本整改
+
+- 使用校准陀螺仪数据，修复 Android `ASENSOR_TYPE_GYROSCOPE` 错读
+  `uncalibrated_gyro` 的问题；
+- 对加速度和陀螺仪按时间戳插值配对，避免两个传感器时间戳不完全相等时丢失 IMU；
+- 保留加速度偏置在线估计，固定已校准陀螺仪偏置，降低静止时位置积分漂移；
+- 使用目标设备 Camera2 pose rotation 对应的相机外参和 `+20.5 ms` 相机/IMU 时间偏移；
+- 使用 640x480 相机输入并在 native 层统一旋转到 tracker 坐标；
+- 固定相机对焦到无穷远，避免自动对焦导致内参漂移；
+- native VINS 使用 `-O3`，减少高频日志和地图渲染复制，降低实时延迟；
+- 初始化失败或跟踪失败时清理失效地图状态，避免旧世界坐标继续污染新轨迹；
+- 回环检测默认启用（原先仅通过已废弃的 iOS 遗留入口开关，Android 上从未真正运行）；
+- 扩大轨迹地图视野并移除固定在世界原点的网格，使路径可全局观察；
+- 录制文件导出到系统“下载/VINS”目录，便于取出和复现问题。
 
 ## 相对上游的主要修改
 
@@ -49,48 +64,6 @@ VINS 滑动窗口优化器，提供实时特征监测、轨迹建图、位姿显
 - 故障恢复不继承已经发散的旧世界坐标；
 - estimator 返回初始化状态时同步清理失效的地图渲染缓存；
 - 降低地图渲染和点云复制开销，减少主视角路径显示延迟。
-
-## 构建环境
-
-- Android Studio（支持 Android Gradle Plugin 9.3.2）；
-- JDK 11 或更高版本；
-- Android SDK 37；
-- Android NDK `21.4.7075529`；
-- CMake `3.22.1`；
-- 目标 ABI：`arm64-v8a`；
-- 最低 Android API：21。
-
-仓库已包含当前构建所需的 OpenCV AAR、native OpenCV、VINS-Mobile、Ceres、Eigen、
-DBoW/DUtils/DVision 和 Boost 源码或二进制依赖。
-
-### Git LFS
-
-Android arm64 版本的预编译 `libceres.a` 约 452 MB，超过 GitHub 单文件 100 MB 限制，
-仓库已通过 `.gitattributes` 将其配置为 Git LFS 对象。首次提交或克隆前需安装 Git LFS：
-
-```bash
-git lfs install
-git lfs pull
-```
-
-不要跳过 LFS 后直接提交该静态库，否则 GitHub 会拒绝 push。源码压缩包中包含完整静态库，
-无需额外下载。
-
-```bash
-./gradlew assembleDebug
-```
-
-生成的 APK 位于：
-
-```text
-app/build/outputs/apk/debug/app-debug.apk
-```
-
-安装：
-
-```bash
-adb install -r app/build/outputs/apk/debug/app-debug.apk
-```
 
 ## 使用
 
