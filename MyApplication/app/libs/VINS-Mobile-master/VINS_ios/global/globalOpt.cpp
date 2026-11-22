@@ -20,7 +20,12 @@ GlobalOptimization::GlobalOptimization() {
 }
 
 GlobalOptimization::~GlobalOptimization() {
-    threadOpt.detach();
+    {
+        std::lock_guard<std::mutex> lock(workerMutex);
+        stopRequested = true;
+    }
+    workerWakeup.notify_one();
+    threadOpt.join();
 }
 
 void GlobalOptimization::GPS2XYZ(double latitude, double longitude, double altitude, double *xyz) {
@@ -69,12 +74,16 @@ void GlobalOptimization::inputGPS(double t, double latitude, double longitude, d
     double xyz[3];
     GPS2XYZ(latitude, longitude, altitude, xyz);
     vector<double> tmp{xyz[0], xyz[1], xyz[2], posAccuracy};
+    std::lock_guard<std::mutex> lock(mPoseMap);
     GPSPositionMap[t] = tmp;
     newGPS = true;
 }
 
 void GlobalOptimization::optimize() {
-    while (true) {
+    std::unique_lock<std::mutex> workerLock(workerMutex);
+    while (!stopRequested) {
+        workerLock.unlock();
+        std::unique_lock<std::mutex> poseLock(mPoseMap);
         if (newGPS) {
             newGPS = false;
             printf("global optimization\n");
@@ -92,7 +101,6 @@ void GlobalOptimization::optimize() {
             ceres::LocalParameterization *local_parameterization = new ceres::QuaternionParameterization();
 
             //add param
-            mPoseMap.lock();
             int length = localPoseMap.size();
             // w^t_i   w^q_i
             double t_array[length][3];
@@ -160,12 +168,10 @@ void GlobalOptimization::optimize() {
                 }
 
             }
-            //mPoseMap.unlock();
             ceres::Solve(options, &problem, &summary);
             //std::cout << summary.BriefReport() << "\n";
 
             // update global pose
-            //mPoseMap.lock();
             iter = globalPoseMap.begin();
             for (int i = 0; i < length; i++, iter++) {
                 vector<double> globalPose{t_array[i][0], t_array[i][1], t_array[i][2],
@@ -192,12 +198,12 @@ void GlobalOptimization::optimize() {
                 }
             }
             //printf("global time %f \n", globalOptimizationTime.toc());
-            mPoseMap.unlock();
         }
-        std::chrono::milliseconds dura(2000);
-        std::this_thread::sleep_for(dura);
+        poseLock.unlock();
+        workerLock.lock();
+        workerWakeup.wait_for(workerLock, std::chrono::seconds(2),
+                              [this] { return stopRequested; });
     }
-    return;
 }
 
 

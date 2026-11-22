@@ -14,6 +14,7 @@
 #include <vector>
 #include <map>
 #include <iostream>
+#include <condition_variable>
 #include <mutex>
 #include <thread>
 #include <eigen3/Eigen/Dense>
@@ -54,6 +55,9 @@ private:
     Eigen::Matrix4d WGPS_T_WVIO;
     Eigen::Vector3d lastP;
     Eigen::Quaterniond lastQ;
+    std::mutex workerMutex;
+    std::condition_variable workerWakeup;
+    bool stopRequested = false;
     std::thread threadOpt;
 
 };

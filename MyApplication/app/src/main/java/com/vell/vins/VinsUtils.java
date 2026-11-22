@@ -83,6 +83,20 @@ public class VinsUtils {
         return nativeReady ? nativeGetInitFailureCount() : 0;
     }
 
+    public static void setMapCamera(float azimuth, float elevation, float distance) {
+        if (nativeReady) {
+            nativeSetMapCamera(azimuth, elevation, distance);
+        }
+    }
+
+    private static native void nativeSetMapCamera(float azimuth, float elevation, float distance);
+
+    public static float[] getScanVertices() {
+        return nativeReady ? nativeGetScanVertices() : new float[0];
+    }
+
+    private static native float[] nativeGetScanVertices();
+
     public static boolean isNativeReady() {
         return nativeReady;
     }

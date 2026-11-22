@@ -1,5 +1,12 @@
 #include "ViewController.hpp"
 
+#include <cmath>
+
+namespace {
+constexpr float kScanVoxelSize = 0.10f;
+constexpr size_t kMaxScanPoints = 12000;
+}
+
 ViewController *ViewController::instance = nullptr;
 ASensorEventQueue *ViewController::accelerometerEventQueue = nullptr;
 ASensorEventQueue *ViewController::gyroscopeEventQueue = nullptr;
@@ -22,7 +29,10 @@ ViewController::~ViewController() {
 }
 
 void ViewController::shutdown() {
-    mainLoop_isCancelled = true;
+    {
+        std::lock_guard<std::mutex> lock(m_buf);
+        mainLoop_isCancelled = true;
+    }
     saveData_isCancelled = true;
     loop_thread_isCancelled = true;
     globalLoopThread_isCancelled = true;
@@ -74,6 +84,9 @@ void ViewController::viewDidLoad() {
 
     if (!feature_tracker)
         feature_tracker = new FeatureTracker();
+    if (!clahe) {
+        clahe = cv::createCLAHE(3.0, cv::Size(8, 8));
+    }
 
     //give projection variance
     vins.setIMUModel();
@@ -186,8 +199,6 @@ void ViewController::processImage(cv::Mat &image, double timeStamp, bool isScree
         cv::cvtColor(input_frame, gray, CV_BGR2GRAY);
         cv::Mat img_with_feature;
         cv::Mat img_equa;
-        cv::Ptr<cv::CLAHE> clahe = cv::createCLAHE();
-        clahe->setClipLimit(3);
         clahe->apply(gray, img_equa);
         TS(time_feature);
 
@@ -208,12 +219,6 @@ void ViewController::processImage(cv::Mat &image, double timeStamp, bool isScree
         featuretracker.readImage(img_equa, img_with_feature, frame_cnt, good_pts, track_len,
                                  img_msg->header, pnp_P, pnp_R, vins_normal);
         TE(time_feature);
-        // painting the dots for the feature visualization
-        for (int i = 0; i < good_pts.size(); i++) {
-            cv::circle(image, good_pts[i], 0,
-                       cv::Scalar(255 * (1 - track_len[i]), 0, 255 * track_len[i]), 7); //BGR
-        }
-
         //image msg buf
         // according to the paper this thing should be the 10Hz Corner Detection(Feature Detection) 
         // opposed to the 30Hz Feature Detection(Feature Tracking)
@@ -221,6 +226,13 @@ void ViewController::processImage(cv::Mat &image, double timeStamp, bool isScree
         if (featuretracker.img_cnt == 0) // True every FREQ (3) frames
         {
             img_msg->point_clouds = featuretracker.image_msg;
+            for (const auto &observation : img_msg->point_clouds) {
+                const int x = cvRound(observation.second.x() * FOCUS_LENGTH_X + PX);
+                const int y = cvRound(observation.second.y() * FOCUS_LENGTH_Y + PY);
+                if (x >= 0 && x < image.cols && y >= 0 && y < image.rows) {
+                    img_msg->feature_colors.emplace(observation.first, image.at<cv::Vec3b>(y, x));
+                }
+            }
             //img_msg callback
             m_buf.lock();
             img_msg_buf.push(img_msg);
@@ -244,8 +256,14 @@ void ViewController::processImage(cv::Mat &image, double timeStamp, bool isScree
         featuretracker.img_cnt = (featuretracker.img_cnt + 1) % FREQ;
 
 
+        // painting the dots for the feature visualization
+        for (int i = 0; i < good_pts.size(); i++) {
+            cv::circle(image, good_pts[i], 0,
+                       cv::Scalar(255 * (1 - track_len[i]), 0, 255 * track_len[i]), 7); //BGR
+        }
         if (featurePreview != nullptr) {
             image.copyTo(*featurePreview);
+            drawPointCloudOverlay(*featurePreview);
         }
         TS(visualize);
         TS(imageCaching);
@@ -293,15 +311,19 @@ void ViewController::processImage(cv::Mat &image, double timeStamp, bool isScree
             if (isScreenRotated)
                 cv::rotate(image, image, cv::ROTATE_180);
         } else {
-            vector<Vector3f> point_cloud;
+            vector<ScanPoint> scan_snapshot;
             vector<Vector3f> trajectory;
             vector<int> trajectory_segments;
             std::array<Vector3f, WINDOW_SIZE> window_Ps;
             std::array<Matrix3f, WINDOW_SIZE> window_Rs;
             bool map_ready;
+            Matrix3f scan_rotation;
+            Vector3f scan_translation;
             {
                 std::lock_guard<std::mutex> render_lock(m_render_feedback);
-                point_cloud = render_point_cloud;
+                scan_snapshot = scan_points;
+                scan_rotation = scan_to_map_rotation;
+                scan_translation = scan_to_map_translation;
                 trajectory = render_path;
                 trajectory_segments = render_path_segments;
                 window_Ps = render_window_Ps;
@@ -325,17 +347,32 @@ void ViewController::processImage(cv::Mat &image, double timeStamp, bool isScree
             }
 
             TS(vins_draw);
+            Vector3f center = Vector3f::Zero();
+            vector<Vector3f> point_cloud;
+            vector<cv::Vec3b> point_colors;
+            point_cloud.reserve(scan_snapshot.size());
+            point_colors.reserve(scan_snapshot.size());
+            for (const ScanPoint &point : scan_snapshot) {
+                point_cloud.push_back(scan_rotation * point.position + scan_translation);
+                point_colors.push_back(point.color);
+                center += point_cloud.back();
+            }
+            if (point_cloud.empty()) {
+                center = window_Ps.back();
+            } else {
+                center /= static_cast<float>(point_cloud.size());
+            }
             vins.drawresult.pose = trajectory;
             vins.drawresult.segment_indexs = trajectory_segments;
-            vins.drawresult.origin_w[0] = window_Ps.back()[0];
-            vins.drawresult.origin_w[1] = window_Ps.back()[1];
-//                vins.drawresult.Fx = 85;
-//                vins.drawresult.Fy = 85;
+            vins.drawresult.origin_w = center;
             vins.drawresult.radius = virtualCamDistance;
-            vins.drawresult.theta = 75;
-            vins.drawresult.phy = 75;
+            vins.drawresult.theta = virtualCamElevation;
+            vins.drawresult.phy = virtualCamAzimuth;
             vins.drawresult.Reprojection(vins.image_show, point_cloud,
-                                         window_Rs.data(), window_Ps.data(), box_in_trajectory);
+                                         window_Rs.data(), window_Ps.data(), box_in_trajectory, &point_colors);
+            cv::putText(vins.image_show, "Scan points: " + std::to_string(point_cloud.size()),
+                        cv::Point(12, vins.image_show.rows - 14), cv::FONT_HERSHEY_SIMPLEX,
+                        0.48, cv::Scalar(35, 60, 35), 1, cv::LINE_AA);
             cv::Mat tmp2 = vins.image_show;
             TE(vins_draw);
 
@@ -360,36 +397,29 @@ void ViewController::processImage(cv::Mat &image, double timeStamp, bool isScree
     TE(ViewController_processImage);
 }
 
-void ViewController::drawPointCloudOverlay(cv::Mat &image) {
-    vector<Vector3f> point_cloud;
-    Vector3f camera_P;
-    Matrix3f camera_R;
-    {
-        std::lock_guard<std::mutex> render_lock(m_render_feedback);
-        if (!render_map_ready || render_point_cloud.empty())
-            return;
-        point_cloud = render_point_cloud;
-        camera_P = render_window_Ps.back();
-        camera_R = render_window_Rs.back();
+vector<float> ViewController::getScanVertices() {
+    std::lock_guard<std::mutex> lock(m_render_feedback);
+    vector<float> vertices;
+    vertices.reserve(6 * scan_points.size());
+    for (const ScanPoint &point : scan_points) {
+        const Vector3f world = scan_to_map_rotation * point.position + scan_to_map_translation;
+        vertices.insert(vertices.end(), {world.x(), world.y(), world.z(),
+                                         float(point.color[2]), float(point.color[1]), float(point.color[0])});
     }
+    return vertices;
+}
 
-    const Matrix3f ric = Utility::ypr2R(Vector3d(RIC_y, RIC_p, RIC_r)).cast<float>();
-    const Matrix3f world_to_camera = (camera_R * ric).transpose();
-    const Vector3f camera_offset(TIC_X, TIC_Y, TIC_Z);
-    const size_t stride = std::max<size_t>(1, point_cloud.size() / 600);
-
-    for (size_t i = 0; i < point_cloud.size(); i += stride) {
-        const Vector3f point_in_camera = world_to_camera *
-                (point_cloud[i] - camera_P - camera_R * camera_offset);
-        if (point_in_camera.z() <= 0.10f)
-            continue;
-
-        const int x = static_cast<int>(FOCUS_LENGTH_X * point_in_camera.x() /
-                                       point_in_camera.z() + PX);
-        const int y = static_cast<int>(FOCUS_LENGTH_Y * point_in_camera.y() /
-                                       point_in_camera.z() + PY);
-        if (x >= 2 && x < image.cols - 2 && y >= 2 && y < image.rows - 2)
-            cv::circle(image, cv::Point(x, y), 2, cv::Scalar(0, 230, 120, 255), -1);
+void ViewController::drawPointCloudOverlay(cv::Mat &image) {
+    std::lock_guard<std::mutex> lock(m_render_feedback);
+    const size_t count = std::min(feature_tracker->ids.size(), feature_tracker->cur_pts.size());
+    for (size_t i = 0; i < count; ++i) {
+        const auto color = mapped_feature_colors.find(feature_tracker->ids[i]);
+        if (color != mapped_feature_colors.end()) {
+            const cv::Point2f &pixel = feature_tracker->cur_pts[i];
+            cv::circle(image, pixel, 5, cv::Scalar(255, 255, 255), 1, cv::LINE_AA);
+            cv::circle(image, pixel, 3, cv::Scalar(color->second[0], color->second[1],
+                                                   color->second[2]), cv::FILLED);
+        }
     }
 }
 
@@ -536,7 +566,9 @@ void ViewController::process() {
 
         if (vins.solver_flag == VINS::INITIAL) {
             std::lock_guard<std::mutex> render_lock(m_render_feedback);
-            render_point_cloud.clear();
+            scan_points.clear();
+            scan_voxels.clear();
+            mapped_feature_colors.clear();
             render_path.clear();
             render_path_segments.clear();
             render_map_ready = false;
@@ -570,6 +602,7 @@ void ViewController::process() {
                  vins.visual_factor_num > 0
                          ? vins.visual_cost / vins.visual_factor_num : -1.0,
                  vins.visual_factor_num, vins.final_cost);
+            vector<std::pair<int, ScanPoint>> scan_candidates;
             m_depth_feedback.lock();
             solved_vins.header = vins.Headers[WINDOW_SIZE - 1];
             solved_vins.Ba = vins.Bas[WINDOW_SIZE - 1];
@@ -590,9 +623,31 @@ void ViewController::process() {
 //                        Vector3d pts_i = it_per_id.estimated_depth * it_per_id.feature_per_frame[0].point;
                 IMG_MSG_LOCAL tmp_feature;
                 tmp_feature.id = it_per_id.feature_id;
-                tmp_feature.position =
-                        vins.r_drift * vins.Rs[imu_i] * (vins.ric * pts_i + vins.tic) +
-                        vins.r_drift * vins.Ps[imu_i] + vins.t_drift;
+                const Vector3d local_point =
+                        vins.Rs[imu_i] * (vins.ric * pts_i + vins.tic) + vins.Ps[imu_i];
+                tmp_feature.position = vins.r_drift * local_point + vins.t_drift;
+                const auto color = img_msg->feature_colors.find(it_per_id.feature_id);
+                const int last_frame = imu_i + it_per_id.used_num - 1;
+                if (it_per_id.used_num >= 4 && last_frame <= WINDOW_SIZE
+                    && color != img_msg->feature_colors.end()
+                    && it_per_id.estimated_depth >= 0.2 && it_per_id.estimated_depth <= 20.0
+                    && local_point.allFinite() && local_point.cwiseAbs().maxCoeff() < 10000.0) {
+                    const Matrix3d first_rotation = vins.Rs[imu_i] * vins.ric;
+                    const Matrix3d last_rotation = vins.Rs[last_frame] * vins.ric;
+                    const Vector3d last_center = vins.Ps[last_frame] + vins.Rs[last_frame] * vins.tic;
+                    const Vector3d in_last_camera = last_rotation.transpose() * (local_point - last_center);
+                    const Vector3d &last_ray = it_per_id.feature_per_frame.back().point;
+                    const double ray_alignment = (first_rotation * pts_i.normalized())
+                            .dot(last_rotation * last_ray.normalized());
+                    if (in_last_camera.z() > 0.2 && ray_alignment < 0.99966) {
+                        const double dx = (in_last_camera.x() / in_last_camera.z() - last_ray.x()) * FOCUS_LENGTH_X;
+                        const double dy = (in_last_camera.y() / in_last_camera.z() - last_ray.y()) * FOCUS_LENGTH_Y;
+                        if (dx * dx + dy * dy <= 16.0) {
+                            scan_candidates.emplace_back(it_per_id.feature_id,
+                                    ScanPoint{local_point.cast<float>(), color->second});
+                        }
+                    }
+                }
                 tmp_feature.track_num = (int) it_per_id.feature_per_frame.size();
                 solved_features.push_back(tmp_feature);
             }
@@ -600,14 +655,26 @@ void ViewController::process() {
 
             {
                 std::lock_guard<std::mutex> render_lock(m_render_feedback);
-                const size_t max_render_points = 180;
-                const size_t stride = std::max<size_t>(1,
-                        vins.correct_point_cloud.size() / max_render_points);
-                render_point_cloud.clear();
-                render_point_cloud.reserve(std::min(max_render_points,
-                        vins.correct_point_cloud.size()));
-                for (size_t i = 0; i < vins.correct_point_cloud.size(); i += stride) {
-                    render_point_cloud.push_back(vins.correct_point_cloud[i]);
+                scan_to_map_rotation = vins.correct_Rs[0] * vins.Rs[0].transpose().cast<float>();
+                scan_to_map_translation =
+                        vins.correct_Ps[0] - scan_to_map_rotation * vins.Ps[0].cast<float>();
+                for (const auto &candidate : scan_candidates) {
+                    if (scan_points.size() >= kMaxScanPoints) {
+                        break;
+                    }
+                    if (mapped_feature_colors.count(candidate.first) != 0) {
+                        continue;
+                    }
+                    const Vector3f &point = candidate.second.position;
+                    const std::array<int, 3> voxel = {{
+                            static_cast<int>(std::floor(point.x() / kScanVoxelSize)),
+                            static_cast<int>(std::floor(point.y() / kScanVoxelSize)),
+                            static_cast<int>(std::floor(point.z() / kScanVoxelSize))
+                    }};
+                    if (scan_voxels.insert(voxel).second) {
+                        scan_points.push_back(candidate.second);
+                        mapped_feature_colors.emplace(candidate.first, candidate.second.color);
+                    }
                 }
                 for (int i = 0; i < WINDOW_SIZE; ++i) {
                     render_window_Ps[i] = vins.correct_Ps[i];

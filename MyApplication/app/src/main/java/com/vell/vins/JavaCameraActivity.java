@@ -1,8 +1,9 @@
 package com.vell.vins;
 
+import android.Manifest;
 import android.app.Activity;
+import android.content.ContentValues;
 import android.content.Context;
-import android.content.pm.PackageInfo;
 import android.content.pm.PackageManager;
 import android.graphics.Bitmap;
 import android.graphics.ImageFormat;
@@ -11,16 +12,15 @@ import android.hardware.SensorEventListener;
 import android.hardware.SensorManager;
 import android.hardware.camera2.CameraAccessException;
 import android.hardware.camera2.CameraDevice;
-import android.location.Criteria;
 import android.location.GnssStatus;
 import android.location.GpsSatellite;
 import android.location.GpsStatus;
-import android.location.LocationListener;
 import android.location.LocationManager;
 import android.media.Image;
 import android.media.ImageReader;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.Environment;
 import android.os.Handler;
 import android.os.HandlerThread;
 import android.os.SystemClock;
@@ -28,7 +28,11 @@ import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
 import androidx.core.app.ActivityCompat;
 import androidx.core.content.ContextCompat;
+import android.net.Uri;
+import android.provider.MediaStore;
 import android.util.Log;
+import android.view.MotionEvent;
+import android.view.ScaleGestureDetector;
 import android.view.View;
 import android.view.WindowInsets;
 import android.widget.RelativeLayout;
@@ -42,12 +46,16 @@ import com.example.myapplication.R;
 import org.opencv.android.Utils;
 import org.opencv.core.Mat;
 
+import java.io.BufferedWriter;
 import java.io.File;
 import java.io.FileNotFoundException;
 import java.io.FileOutputStream;
-import java.util.ArrayList;
+import java.io.IOException;
+import java.io.OutputStream;
+import java.io.OutputStreamWriter;
+import java.nio.charset.StandardCharsets;
 import java.util.Date;
-import java.util.Iterator;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 
@@ -64,10 +72,18 @@ public class JavaCameraActivity extends Activity {
     private Handler sensorProcessingHandler;
     private JavaCamera javaCamera;
     private Vins vins;
+    private boolean resumed;
+    private boolean locationSubscribed;
+    private GnssStatus.Callback gnssCallback;
+    private GpsStatus.Listener gpsStatusListener;
     private volatile boolean saveFrame = false;
     private File saveDir;
     private boolean useLocalImage = true;
     private long lastPreviewTimeNanos;
+    private float mapAzimuth = 45f;
+    private float mapElevation = 30f;
+    private float mapDistance = 8f;
+    private boolean showingMap;
     // The native feature tracker normally takes 3-6 ms on the target device.
     // Keep the preview close to the 30 FPS camera stream instead of imposing
     // the previous 12 FPS UI cap.
@@ -138,6 +154,7 @@ public class JavaCameraActivity extends Activity {
                 runOnUiThread(new Runnable() {
                     @Override
                     public void run() {
+                        showingMap = mapRendered;
                         if (mapRendered) {
                             ((ImageView) findViewById(R.id.java_camera_view)).setImageBitmap(originBitmap);
                         }
@@ -168,8 +185,7 @@ public class JavaCameraActivity extends Activity {
         super.onCreate(savedInstanceState);
         setContentView(R.layout.act_java_camera);
         applySystemBarInsets();
-        // first make sure the necessary permissions are given
-        checkPermissionsIfNeccessary();
+        installMapGestures();
         File appStorage = getExternalFilesDir(null);
         if (appStorage == null) {
             appStorage = getFilesDir();
@@ -215,13 +231,142 @@ public class JavaCameraActivity extends Activity {
                 ((TextView) v).setText(isRecording ? "停止" : "录像");
             }
         });
+        findViewById(R.id.export_scan).setOnClickListener(this::exportScan);
         vins = new Vins();
 
         subscribeToImuUpdates(vins, SensorManager.SENSOR_DELAY_FASTEST);
-        subscribeToLocationUpdates(vins, 20);
+        requestMissingPermissions();
+    }
 
-        final LocationManager locationManager = (LocationManager) getSystemService(LOCATION_SERVICE);
-        registerGnssStatusListener(locationManager);
+    private void installMapGestures() {
+        ScaleGestureDetector scale = new ScaleGestureDetector(this,
+                new ScaleGestureDetector.SimpleOnScaleGestureListener() {
+                    @Override
+                    public boolean onScale(ScaleGestureDetector detector) {
+                        mapDistance = Math.max(1f, Math.min(60f,
+                                mapDistance / detector.getScaleFactor()));
+                        updateMapCamera();
+                        return true;
+                    }
+                });
+        scale.setQuickScaleEnabled(false);
+        findViewById(R.id.java_camera_view).setOnTouchListener(new View.OnTouchListener() {
+            private float lastX;
+            private float lastY;
+            private boolean dragging;
+
+            @Override
+            public boolean onTouch(View view, MotionEvent event) {
+                if (!showingMap) {
+                    dragging = false;
+                    return false;
+                }
+                scale.onTouchEvent(event);
+                switch (event.getActionMasked()) {
+                    case MotionEvent.ACTION_DOWN:
+                        lastX = event.getX();
+                        lastY = event.getY();
+                        dragging = true;
+                        break;
+                    case MotionEvent.ACTION_POINTER_DOWN:
+                    case MotionEvent.ACTION_UP:
+                    case MotionEvent.ACTION_CANCEL:
+                        dragging = false;
+                        break;
+                    case MotionEvent.ACTION_MOVE:
+                        if (event.getPointerCount() == 1) {
+                            float x = event.getX();
+                            float y = event.getY();
+                            if (dragging) {
+                                mapAzimuth = (mapAzimuth + 180f * (x - lastX) / view.getWidth()) % 360f;
+                                mapElevation = Math.max(-80f, Math.min(85f,
+                                        mapElevation + 140f * (y - lastY) / view.getHeight()));
+                                updateMapCamera();
+                            }
+                            lastX = x;
+                            lastY = y;
+                            dragging = true;
+                        }
+                        break;
+                    default:
+                        break;
+                }
+                return true;
+            }
+        });
+    }
+
+    private void updateMapCamera() {
+        VinsUtils.setMapCamera(mapAzimuth, mapElevation, mapDistance);
+    }
+
+    private void exportScan(View button) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+            Toast.makeText(this, "点云导出需要 Android 10 或更高版本", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        float[] points = VinsUtils.getScanVertices();
+        if (points.length == 0) {
+            Toast.makeText(this, "还没有可导出的点云", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        button.setEnabled(false);
+        new Thread(() -> {
+            String message = saveScanToDownloads(points)
+                    ? "点云已保存到 下载/VINS" : "点云导出失败";
+            runOnUiThread(() -> {
+                button.setEnabled(true);
+                Toast.makeText(this, message, Toast.LENGTH_SHORT).show();
+            });
+        }, "VinsScanExport").start();
+    }
+
+    @androidx.annotation.RequiresApi(Build.VERSION_CODES.Q)
+    private boolean saveScanToDownloads(float[] points) {
+        ContentValues values = new ContentValues();
+        values.put(MediaStore.MediaColumns.DISPLAY_NAME, "VINS_scan_" + System.currentTimeMillis() + ".ply");
+        values.put(MediaStore.MediaColumns.MIME_TYPE, "application/octet-stream");
+        values.put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/VINS");
+        values.put(MediaStore.MediaColumns.IS_PENDING, 1);
+        Uri uri = null;
+        try {
+            uri = getContentResolver().insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values);
+            if (uri == null) {
+                return false;
+            }
+            try (OutputStream output = getContentResolver().openOutputStream(uri)) {
+                if (output == null) {
+                    throw new IOException("Unable to open PLY output");
+                }
+                try (BufferedWriter writer = new BufferedWriter(
+                        new OutputStreamWriter(output, StandardCharsets.US_ASCII))) {
+                    writer.write("ply\nformat ascii 1.0\nelement vertex " + points.length / 6
+                            + "\nproperty float x\nproperty float y\nproperty float z"
+                            + "\nproperty uchar red\nproperty uchar green\nproperty uchar blue\nend_header\n");
+                    for (int i = 0; i < points.length; i += 6) {
+                        writer.write(points[i] + " " + points[i + 1] + " " + points[i + 2]
+                                + " " + (int) points[i + 3] + " " + (int) points[i + 4]
+                                + " " + (int) points[i + 5] + "\n");
+                    }
+                }
+            }
+            ContentValues published = new ContentValues();
+            published.put(MediaStore.MediaColumns.IS_PENDING, 0);
+            if (getContentResolver().update(uri, published, null, null) == 0) {
+                throw new IOException("Unable to publish PLY");
+            }
+            return true;
+        } catch (IOException | RuntimeException e) {
+            Log.e(TAG, "Unable to export scan", e);
+            if (uri != null) {
+                try {
+                    getContentResolver().delete(uri, null, null);
+                } catch (RuntimeException cleanupError) {
+                    Log.w(TAG, "Unable to remove incomplete PLY", cleanupError);
+                }
+            }
+            return false;
+        }
     }
 
     private void applySystemBarInsets() {
@@ -256,6 +401,12 @@ public class JavaCameraActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
+        resumed = true;
+        startCamera();
+        subscribeToLocationUpdates();
+    }
+
+    private void startCamera() {
         javaCamera.open(this, new CameraDevice.StateCallback() {
             @Override
             public void onOpened(CameraDevice camera) {
@@ -280,6 +431,12 @@ public class JavaCameraActivity extends Activity {
 
     @Override
     protected void onPause() {
+        resumed = false;
+        showingMap = false;
+        mapAzimuth = 45f;
+        mapElevation = 30f;
+        mapDistance = 8f;
+        unsubscribeFromLocationUpdates();
         javaCamera.close();
         VinsUtils.shutdown();
         super.onPause();
@@ -301,50 +458,34 @@ public class JavaCameraActivity extends Activity {
         super.onDestroy();
     }
 
-    /**
-     * @return true if permissions where given
-     */
-    private boolean checkPermissionsIfNeccessary() {
-        try {
-            PackageInfo info = getPackageManager().getPackageInfo(this.getPackageName(), PackageManager.GET_PERMISSIONS);
-            if (info.requestedPermissions != null) {
-                List<String> permissionsNotGrantedYet = new ArrayList<>(info.requestedPermissions.length);
-                for (String p : info.requestedPermissions) {
-                    if (ContextCompat.checkSelfPermission(this, p) != PackageManager.PERMISSION_GRANTED) {
-                        permissionsNotGrantedYet.add(p);
-                    }
-                }
-                if (permissionsNotGrantedYet.size() > 0) {
-                    ActivityCompat.requestPermissions(this, permissionsNotGrantedYet.toArray(new String[permissionsNotGrantedYet.size()]),
-                            PERMISSIONS_REQUEST_CODE);
-                    return false;
-                }
-            }
-        } catch (PackageManager.NameNotFoundException e) {
-            e.printStackTrace();
-        }
+    private boolean hasPermission(String permission) {
+        return ContextCompat.checkSelfPermission(this, permission)
+                == PackageManager.PERMISSION_GRANTED;
+    }
 
-        return true;
+    private void requestMissingPermissions() {
+        List<String> permissions = new ArrayList<>();
+        if (!hasPermission(Manifest.permission.CAMERA)) {
+            permissions.add(Manifest.permission.CAMERA);
+        }
+        if (!hasPermission(Manifest.permission.ACCESS_FINE_LOCATION)) {
+            permissions.add(Manifest.permission.ACCESS_FINE_LOCATION);
+            permissions.add(Manifest.permission.ACCESS_COARSE_LOCATION);
+        }
+        if (!permissions.isEmpty()) {
+            ActivityCompat.requestPermissions(this, permissions.toArray(new String[0]),
+                    PERMISSIONS_REQUEST_CODE);
+        }
     }
 
     @Override
     public void onRequestPermissionsResult(int requestCode,
-                                           @NonNull String permissions[],
+                                           @NonNull String[] permissions,
                                            @NonNull int[] grantResults) {
-
-        if (requestCode == PERMISSIONS_REQUEST_CODE) {
-            boolean hasAllPermissions = true;
-            // If request is cancelled, the result arrays are empty.
-            if (grantResults.length == 0)
-                hasAllPermissions = false;
-            for (int result : grantResults) {
-                if (result != PackageManager.PERMISSION_GRANTED)
-                    hasAllPermissions = false;
-            }
-
-            if (!hasAllPermissions) {
-                finish();
-            }
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        if (requestCode == PERMISSIONS_REQUEST_CODE && resumed) {
+            startCamera();
+            subscribeToLocationUpdates();
         }
     }
 
@@ -360,42 +501,89 @@ public class JavaCameraActivity extends Activity {
         }
     }
 
-    private void subscribeToLocationUpdates(LocationListener listener, long minTimeMsec) {
-        final LocationManager locationManager = (LocationManager) getSystemService(LOCATION_SERVICE);
-        final String bestProvider = locationManager.getBestProvider(new Criteria(), false);
-        if (bestProvider != null) {
-            locationManager.requestLocationUpdates(bestProvider, minTimeMsec, 0.01f, listener);
-        } else {
-            Log.w(TAG, "No location provider available");
+    private void subscribeToLocationUpdates() {
+        if (locationSubscribed) {
+            return;
         }
-    }
-
-    private void registerGnssStatusListener(final LocationManager locationManager) {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-            locationManager.registerGnssStatusCallback(new GnssStatus.Callback() {
-                @Override
-                public void onSatelliteStatusChanged(GnssStatus status) {
-                    updateGpsSatelliteCount(status.getSatelliteCount());
-                }
-            });
+        boolean fine = hasPermission(Manifest.permission.ACCESS_FINE_LOCATION);
+        boolean coarse = hasPermission(Manifest.permission.ACCESS_COARSE_LOCATION);
+        if (!fine && !coarse) {
             return;
         }
 
-        locationManager.addGpsStatusListener(new GpsStatus.Listener() {
-            @Override
-            public void onGpsStatusChanged(int event) {
-                GpsStatus status = locationManager.getGpsStatus(null);
-                int count = 0;
-                if (status != null && event == GpsStatus.GPS_EVENT_SATELLITE_STATUS) {
-                    Iterator<GpsSatellite> satellites = status.getSatellites().iterator();
-                    while (satellites.hasNext() && count < status.getMaxSatellites()) {
-                        satellites.next();
-                        count++;
-                    }
-                }
-                updateGpsSatelliteCount(count);
+        LocationManager manager = (LocationManager) getSystemService(LOCATION_SERVICE);
+        try {
+            String provider = fine && manager.getAllProviders().contains(LocationManager.GPS_PROVIDER)
+                    ? LocationManager.GPS_PROVIDER : LocationManager.NETWORK_PROVIDER;
+            if (manager.getAllProviders().contains(provider)) {
+                manager.requestLocationUpdates(provider, 20, 0.01f, vins);
+                locationSubscribed = true;
             }
-        });
+            if (fine) {
+                registerGnssStatusListener(manager);
+            }
+        } catch (SecurityException e) {
+            Log.w(TAG, "Location permission unavailable", e);
+        }
+    }
+
+    private void unsubscribeFromLocationUpdates() {
+        LocationManager manager = (LocationManager) getSystemService(LOCATION_SERVICE);
+        if (locationSubscribed) {
+            manager.removeUpdates(vins);
+            locationSubscribed = false;
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && gnssCallback != null) {
+            manager.unregisterGnssStatusCallback(gnssCallback);
+            gnssCallback = null;
+        }
+        if (gpsStatusListener != null) {
+            manager.removeGpsStatusListener(gpsStatusListener);
+            gpsStatusListener = null;
+        }
+    }
+
+    @android.annotation.SuppressLint("MissingPermission")
+    private void registerGnssStatusListener(LocationManager manager) {
+        // The caller checks fine location and handles permission changes during registration.
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+            if (gnssCallback == null) {
+                GnssStatus.Callback callback = new GnssStatus.Callback() {
+                    @Override
+                    public void onSatelliteStatusChanged(GnssStatus status) {
+                        updateGpsSatelliteCount(status.getSatelliteCount());
+                    }
+                };
+                if (manager.registerGnssStatusCallback(callback)) {
+                    gnssCallback = callback;
+                }
+            }
+            return;
+        }
+
+        if (gpsStatusListener == null) {
+            GpsStatus.Listener listener = event -> {
+                if (event != GpsStatus.GPS_EVENT_SATELLITE_STATUS
+                        || !hasPermission(Manifest.permission.ACCESS_FINE_LOCATION)) {
+                    return;
+                }
+                try {
+                    GpsStatus status = manager.getGpsStatus(null);
+                    int count = 0;
+                    if (status != null) {
+                        for (GpsSatellite satellite : status.getSatellites()) {
+                            count++;
+                        }
+                    }
+                    updateGpsSatelliteCount(count);
+                } catch (SecurityException e) {
+                    Log.w(TAG, "GPS status permission unavailable", e);
+                }
+            };
+            if (manager.addGpsStatusListener(listener)) {
+                gpsStatusListener = listener;
+            }
+        }
     }
 
     private void updateGpsSatelliteCount(final int count) {

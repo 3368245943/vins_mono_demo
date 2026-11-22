@@ -92,6 +92,19 @@
             android:textColor="#FF8C82"
             android:textSize="10sp"
             android:textStyle="bold" />
+
+        <TextView
+            android:id="@+id/export_scan"
+            android:layout_width="46dp"
+            android:layout_height="46dp"
+            android:layout_marginTop="10dp"
+            android:background="@drawable/vins_control"
+            android:contentDescription="导出点云"
+            android:gravity="center"
+            android:text="PLY"
+            android:textColor="#FFFFFF"
+            android:textSize="10sp"
+            android:textStyle="bold" />
     </LinearLayout>
 
     <LinearLayout

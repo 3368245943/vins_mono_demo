@@ -22,7 +22,9 @@
 
 #import "global_param.hpp"
 #import "VINS.hpp"
+#include <atomic>
 #include <queue>
+#include <set>
 #import "draw_result.hpp"
 
 #include "keyframe.h"
@@ -82,6 +84,7 @@ struct IMU_MSG {
 struct IMG_MSG {
     NSTimeInterval header;
     map<int, Vector3d> point_clouds;
+    map<int, cv::Vec3b> feature_colors;
 };
 
 struct IMG_DATA {
@@ -120,6 +123,7 @@ private:
     //CvVideoCamera* videoCamera;
     bool isCapturing;
     cv::Ptr<FeatureTracker> feature_tracker;
+    cv::Ptr<cv::CLAHE> clahe;
     cv::Size frameSize;
     // never used? uint64_t prevTime;
     std::mutex _condition;          // NSCondition *_condition;
@@ -289,7 +293,17 @@ private:
 
     // Snapshot the back-end map for rendering on the Camera2 callback thread.
     std::mutex m_render_feedback;
-    vector<Vector3f> render_point_cloud;
+    // Store scan points in the local VINS frame so the latest loop correction
+    // can be applied to the entire cloud at render time.
+    std::set<std::array<int, 3>> scan_voxels;
+    struct ScanPoint {
+        Vector3f position;
+        cv::Vec3b color;
+    };
+    vector<ScanPoint> scan_points;
+    map<int, cv::Vec3b> mapped_feature_colors;
+    Matrix3f scan_to_map_rotation = Matrix3f::Identity();
+    Vector3f scan_to_map_translation = Vector3f::Zero();
     vector<Vector3f> render_path;
     vector<int> render_path_segments;
     std::array<Vector3f, WINDOW_SIZE> render_window_Ps;
@@ -371,6 +385,8 @@ public:
         return vins.correct_point_cloud;
     }
 
+    vector<float> getScanVertices();
+
     Vector3f getLatestPosition() {
         return lateast_P;
     }
@@ -413,7 +429,9 @@ public:
     std::string tvLoopText{"LOOP:"};
     bool initImageVisible = true;
 
-    float virtualCamDistance = 15;
+    float virtualCamDistance = 8;
+    float virtualCamAzimuth = 45;
+    float virtualCamElevation = 30;
 
 // MARK: ViewController Methods
 
@@ -466,7 +484,7 @@ public:
     void send_imu(const ImuConstPtr &imu_msg);
 
     //TODO: solve quick fix
-    bool mainLoop_isCancelled = false;
+    std::atomic<bool> mainLoop_isCancelled{false};
 
     /**
      * VINS thread: this thread tightly fuses the visual measurements and imu data and solves pose, velocity, IMU bias, 3D feature for all frame in WINNDOW
@@ -481,7 +499,7 @@ public:
 
 
     //TODO: solve quick fix
-    bool loop_thread_isCancelled = false;
+    std::atomic<bool> loop_thread_isCancelled{false};
 
     /**
      * Loop detection thread: this thread detect loop for newest keyframe and retrieve features
@@ -489,7 +507,7 @@ public:
     void loopDetectionLoop();
 
     //TODO: solve quick fix
-    bool globalLoopThread_isCancelled = false;
+    std::atomic<bool> globalLoopThread_isCancelled{false};
 
     /**
      * GLobal Pose graph thread: optimize global pose graph based on realative pose from vins and update the keyframe database
@@ -833,7 +851,7 @@ public:
     */
 
     //TODO: solve quick fix
-    bool saveData_isCancelled = false;
+    std::atomic<bool> saveData_isCancelled{false};
 
     void saveDataLoop();
 

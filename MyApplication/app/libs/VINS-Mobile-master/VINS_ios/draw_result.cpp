@@ -915,47 +915,30 @@ void DrawResult::drawBoxVirturCam(cv::Mat &result) {
  
  */
 cv::Point2f DrawResult::World2VirturCam(Eigen::Vector3f xyz, float &depth) {
-    Vector3f camInWorld_T;
-    if (phy > 89)
-        phy = 89;
-    else if (phy < -89)
-        phy = -89;
-    if (theta > 89)
-        theta = 89;
-    else if (theta < -89)
-        theta = -89;
-
-    camInWorld_T.z() = radius * sin(theta * C_PI / 180.0);
-    camInWorld_T.x() = -radius * cos(theta * C_PI / 180.0) * sin(phy * C_PI / 180.0);
-    camInWorld_T.y() = -radius * cos(theta * C_PI / 180.0) * cos(phy * C_PI / 180.0);
-    Matrix3f camInWorld_R;
-    /*make sure camera optical axis is towards to world origin
-     camInWorld_T = -camInWorld_R * (0, 0, 1)^T
-     */
-    //camInWorld_R = Utility::ypr2R(Vector3f(0, 0, -theta)) * Utility::ypr2R(Vector3f(0, phy, 0)) * Utility::ypr2R(Vector3f(0, 0, -90));
-    Vector3f Zwc = -camInWorld_T / camInWorld_T.lpNorm<2>();
-    Vector3f Xwc;
-    Xwc << 1.0, -camInWorld_T.x() / camInWorld_T.y(), 0;
-    Xwc = Xwc / Xwc.lpNorm<2>();
-    Vector3f Ywc = Zwc.cross(Xwc);
-    Ywc = Ywc / Ywc.lpNorm<2>();
-
-    camInWorld_R << Xwc.x(), Ywc.x(), Zwc.x(),
-            Xwc.y(), Ywc.y(), Zwc.y(),
-            Xwc.z(), Ywc.z(), Zwc.z();
-
-    Vector3f Pc = camInWorld_R.transpose() * (xyz - origin_w - camInWorld_T);
+    const float azimuth = phy * C_PI / 180.0;
+    const float elevation = theta * C_PI / 180.0;
+    const float sin_azimuth = std::sin(azimuth);
+    const float cos_azimuth = std::cos(azimuth);
+    const float sin_elevation = std::sin(elevation);
+    const float cos_elevation = std::cos(elevation);
+    const Vector3f forward(cos_elevation * sin_azimuth,
+                           cos_elevation * cos_azimuth, -sin_elevation);
+    const Vector3f right(cos_azimuth, -sin_azimuth, 0);
+    const Vector3f down = forward.cross(right);
+    const Vector3f offset = xyz - origin_w;
+    depth = forward.dot(offset) + radius;
+    const float projection_depth = std::max(depth, 0.05f);
 
     cv::Point2f pts;
-    pts.x = Fx * Pc.x() / Pc.z() + Y0;
-    pts.y = Fy * Pc.y() / Pc.z() + X0;
-    depth = Pc.z();
+    pts.x = Fx * right.dot(offset) / projection_depth + Y0;
+    pts.y = Fy * down.dot(offset) / projection_depth + X0;
     return pts;
 }
 
 void
 DrawResult::Reprojection(cv::Mat &result, vector<Vector3f> &point_cloud, const Matrix3f *R_window,
-                         const Vector3f *T_window, bool box_in_trajectorty) {
+                         const Vector3f *T_window, bool box_in_trajectorty,
+                         const vector<cv::Vec3b> *point_colors) {
     float depth_marker;
     cv::Mat aa(WIDTH, HEIGHT, CV_8UC3, Scalar(242, 242, 242));
     result = aa;
@@ -971,59 +954,19 @@ DrawResult::Reprojection(cv::Mat &result, vector<Vector3f> &point_cloud, const M
 
     cv::Point2f pts_pre;
     cv::Point2f pts;
-
-    for (int i = 0; i < pose.size(); i++) {
-        Eigen::Vector3f Pc;
+    float previous_depth = 0.0f;
+    for (size_t i = 0; i < pose.size(); ++i) {
         pts = World2VirturCam(pose[i], depth_marker);
-        if (i == 0) {
-            pts_pre = pts;
-            continue;
+        if (previous_depth > 0.05f && depth_marker > 0.05f) {
+            while (trajectory_color.size() <= segment_indexs[i]) {
+                trajectory_color.push_back(newColor());
+            }
+            cv::line(result, pts_pre, pts, trajectory_color[segment_indexs[i]], 2);
         }
-
-        while (trajectory_color.size() <= segment_indexs[i])
-            trajectory_color.push_back(newColor());
-        cv::line(result, pts_pre, pts, trajectory_color[segment_indexs[i]], 2, 8, 0);
-
         pts_pre = pts;
+        previous_depth = depth_marker;
     }
-    //draw frame arrow
-    {
-        Vector3f p1, p2;
-        cv::Point2f pt1, pt2;
-        float length = 2.4 * 400 * radius / (Fx * 5.0);
-        float scale_factor;
-        p1 << -length, 0, 0;
-        p2 << length, 0, 0;
-        pt1 = World2VirturCam(p1, depth_marker);
-        pt2 = World2VirturCam(p2, depth_marker);
 
-        arrowedLine(result, pt1, pt2, cvScalar(100, 100, 100), 1, 8, 0, 0.02);
-        cv::putText(result, "X", pt2, 0, 0.5, cvScalar(100, 100, 100));
-
-        p1 << 0, -length, 0;
-        p2 << 0, length, 0;
-        pt1 = World2VirturCam(p1, depth_marker);
-        pt2 = World2VirturCam(p2, depth_marker);
-
-        arrowedLine(result, pt1, pt2, cvScalar(100, 100, 100), 1, 8, 0, 0.02);
-        cv::putText(result, "Y", pt2, 0, 0.5, cvScalar(100, 100, 100));
-
-        p1 << 0, 0, -length;
-        p2 << 0, 0, length;
-        pt1 = World2VirturCam(p1, depth_marker);
-        pt2 = World2VirturCam(p2, depth_marker);
-
-        arrowedLine(result, pt1, pt2, cvScalar(100, 100, 100), 1, 8, 0, 0.02);
-        cv::putText(result, "Z", pt2, 0, 0.5, cvScalar(100, 100, 100));
-
-        //draw grid
-        // Removed: the grid was drawn at a fixed 8x8 m patch around the world
-        // origin while the trajectory renders around the latest position, so it
-        // sat off to one side and shrank once the virtual camera pulled back for
-        // a wider view. It carried no scale information the user needed.
-        {
-        }
-    }
     //draw camera
     for (int i = 0; i < WINDOW_SIZE; i++) {
         float length;
@@ -1034,8 +977,14 @@ DrawResult::Reprojection(cv::Mat &result, vector<Vector3f> &point_cloud, const M
         }
         vector<Vector3f> camera_coner_w = calculate_camera_pose(T_window[i], R_window[i], length);
         vector<cv::Point2f> camera_coner;
-        for (auto it : camera_coner_w) {
-            camera_coner.push_back(World2VirturCam(it, depth_marker));
+        for (const Vector3f &corner : camera_coner_w) {
+            const cv::Point2f projected = World2VirturCam(corner, depth_marker);
+            if (depth_marker > 0.05f) {
+                camera_coner.push_back(projected);
+            }
+        }
+        if (camera_coner.size() != camera_coner_w.size()) {
+            continue;
         }
 
         CvScalar camera_color = cvScalar(0, 0, 255);
@@ -1054,13 +1003,12 @@ DrawResult::Reprojection(cv::Mat &result, vector<Vector3f> &point_cloud, const M
     if (box_in_trajectorty)
         drawBoxVirturCam(result);
 
-    for (int i = 0; i < point_cloud.size(); i++) {
-        Eigen::Vector3f Pc;
-        Pc = RIC.transpose() * point_cloud[i];
-        Eigen::Vector3f Pv;
+    for (size_t i = 0; i < point_cloud.size(); ++i) {
         pts = World2VirturCam(point_cloud[i], depth_marker);
-        if (checkBorder(pts)) {
-            cv::circle(result, pts, 0, cvScalar(0, 255, 0), 3);
+        if (depth_marker > 0.05f && checkBorder(pts)) {
+            const cv::Vec3b color = point_colors ? (*point_colors)[i] : cv::Vec3b(65, 145, 30);
+            cv::circle(result, pts, 2, cv::Scalar(85, 85, 85), cv::FILLED);
+            cv::circle(result, pts, 1, cv::Scalar(color[0], color[1], color[2]), cv::FILLED);
         }
     }
 

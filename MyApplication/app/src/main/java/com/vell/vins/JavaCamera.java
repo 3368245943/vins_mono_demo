@@ -13,6 +13,7 @@ import android.hardware.camera2.CaptureRequest;
 import android.media.ImageReader;
 import android.os.Handler;
 import android.os.HandlerThread;
+import android.os.Looper;
 import android.util.Log;
 import android.util.Range;
 import androidx.core.content.ContextCompat;
@@ -58,7 +59,11 @@ public class JavaCamera {
         imageReaders.add(imageReader);
     }
 
-    public boolean open(Context context, CameraDevice.StateCallback callback) {
+    public synchronized boolean open(Context context, CameraDevice.StateCallback callback) {
+        if (cameraOpen) {
+            return true;
+        }
+        close();
         openCallback = callback;
         try {
             cameraManager = (CameraManager) context.getSystemService(Context.CAMERA_SERVICE);
@@ -71,14 +76,15 @@ public class JavaCamera {
             cameraOpen = true;
             // start up Camera (not the recording)
             cameraManager.openCamera(cameraID, cameraDeviceStateCallback, cameraHandler);
-        } catch (CameraAccessException e) {
-            e.printStackTrace();
+        } catch (CameraAccessException | IllegalArgumentException | SecurityException e) {
+            Log.e(TAG, "Unable to open camera", e);
+            close();
             return false;
         }
         return true;
     }
 
-    public void close() {
+    public synchronized void close() {
         cameraOpen = false;
         if (captureSession != null) {
             captureSession.close();
@@ -107,15 +113,17 @@ public class JavaCamera {
     private CameraCaptureSession.StateCallback sessionStateCallback = new CameraCaptureSession.StateCallback() {
         @Override
         public void onConfigured(CameraCaptureSession session) {
-            if (!cameraOpen || camera == null || session.getDevice() != camera || captureBuilder == null) {
-                session.close();
-                return;
-            }
-            try {
-                captureSession = session;
-                session.setRepeatingRequest(captureBuilder.build(), null, cameraHandler);
-            } catch (CameraAccessException | IllegalStateException e) {
-                e.printStackTrace();
+            synchronized (JavaCamera.this) {
+                if (!cameraOpen || camera == null || session.getDevice() != camera || captureBuilder == null) {
+                    session.close();
+                    return;
+                }
+                try {
+                    captureSession = session;
+                    session.setRepeatingRequest(captureBuilder.build(), null, cameraHandler);
+                } catch (CameraAccessException | IllegalStateException e) {
+                    e.printStackTrace();
+                }
             }
         }
 
@@ -128,43 +136,57 @@ public class JavaCamera {
     private CameraDevice.StateCallback cameraDeviceStateCallback = new CameraDevice.StateCallback() {
         @Override
         public void onOpened(CameraDevice cameraDevice) {
-            if (!cameraOpen) {
-                cameraDevice.close();
-                return;
-            }
-            try {
+            synchronized (JavaCamera.this) {
+                if (!cameraOpen || cameraHandler == null
+                        || Looper.myLooper() != cameraHandler.getLooper()) {
+                    cameraDevice.close();
+                    return;
+                }
                 camera = cameraDevice;
-
-                startCameraView(camera);
-            } catch (CameraAccessException e) {
-                e.printStackTrace();
-            }
-            if (openCallback != null) {
-                openCallback.onOpened(cameraDevice);
+                try {
+                    startCameraView(cameraDevice);
+                } catch (CameraAccessException | IllegalArgumentException | IllegalStateException e) {
+                    Log.e(TAG, "Unable to configure camera", e);
+                    close();
+                    return;
+                }
+                if (openCallback != null) {
+                    openCallback.onOpened(cameraDevice);
+                }
             }
         }
 
         @Override
         public void onDisconnected(CameraDevice camera) {
-            if (JavaCamera.this.camera == camera) {
-                JavaCamera.this.camera = null;
-                cameraOpen = false;
-            }
-            camera.close();
-            if (openCallback != null) {
-                openCallback.onDisconnected(camera);
+            synchronized (JavaCamera.this) {
+                if (cameraHandler == null || Looper.myLooper() != cameraHandler.getLooper()) {
+                    camera.close();
+                    return;
+                }
+                if (JavaCamera.this.camera == camera || JavaCamera.this.camera == null) {
+                    close();
+                }
+                camera.close();
+                if (openCallback != null) {
+                    openCallback.onDisconnected(camera);
+                }
             }
         }
 
         @Override
         public void onError(CameraDevice camera, int error) {
-            if (JavaCamera.this.camera == camera) {
-                JavaCamera.this.camera = null;
-                cameraOpen = false;
-            }
-            camera.close();
-            if (openCallback != null) {
-                openCallback.onError(camera, error);
+            synchronized (JavaCamera.this) {
+                if (cameraHandler == null || Looper.myLooper() != cameraHandler.getLooper()) {
+                    camera.close();
+                    return;
+                }
+                if (JavaCamera.this.camera == camera || JavaCamera.this.camera == null) {
+                    close();
+                }
+                camera.close();
+                if (openCallback != null) {
+                    openCallback.onError(camera, error);
+                }
             }
         }
     };
@@ -173,12 +195,7 @@ public class JavaCamera {
      * starts CameraView
      */
     private void startCameraView(CameraDevice camera) throws CameraAccessException {
-        try {
-            // to set request for CameraView
-            captureBuilder = camera.createCaptureRequest(CameraDevice.TEMPLATE_RECORD);
-        } catch (CameraAccessException e) {
-            e.printStackTrace();
-        }
+        captureBuilder = camera.createCaptureRequest(CameraDevice.TEMPLATE_RECORD);
 
         captureBuilder.set(CaptureRequest.CONTROL_MODE, CameraMetadata.CONTROL_MODE_AUTO);
         captureBuilder.set(CaptureRequest.CONTROL_CAPTURE_INTENT,

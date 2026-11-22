@@ -112,7 +112,11 @@ Java_com_vell_vins_VinsUtils_nativeShutdown(JNIEnv *env, jclass type) {
 extern "C"
 JNIEXPORT jfloatArray JNICALL
 Java_com_vell_vins_VinsUtils_nativeGetLatestPosition(JNIEnv *env, jclass type) {
-    Vector3f pos = viewControllerGlobal->getLatestPosition();
+    std::lock_guard<std::mutex> lock(lifecycleMutex);
+    Vector3f pos = Vector3f::Zero();
+    if (inited) {
+        pos = viewControllerGlobal->getLatestPosition();
+    }
     jfloat posJ[3] = {
             pos(0), pos(1), pos(2)
     };
@@ -124,11 +128,13 @@ Java_com_vell_vins_VinsUtils_nativeGetLatestPosition(JNIEnv *env, jclass type) {
 extern "C"
 JNIEXPORT jfloatArray JNICALL
 Java_com_vell_vins_VinsUtils_nativeGetLatestRotation(JNIEnv *env, jclass type) {
+    std::lock_guard<std::mutex> lock(lifecycleMutex);
 
-    Matrix3f rot = viewControllerGlobal->getLatestRotation();
-    // 旋转90度
-    Eigen::Matrix3f RIC = Utility::ypr2R(Vector3d(0.0f, 90.0f, 0.0f)).cast<float>();
-    rot = rot * RIC;
+    Matrix3f rot = Matrix3f::Identity();
+    if (inited) {
+        const Matrix3f correction = Utility::ypr2R(Vector3d(0.0, 90.0, 0.0)).cast<float>();
+        rot = viewControllerGlobal->getLatestRotation() * correction;
+    }
     jfloat posJ[9] = {
             rot(0, 0), rot(0, 1), rot(0, 2),
             rot(1, 0), rot(1, 1), rot(1, 2),
@@ -142,10 +148,13 @@ Java_com_vell_vins_VinsUtils_nativeGetLatestRotation(JNIEnv *env, jclass type) {
 extern "C"
 JNIEXPORT jfloatArray JNICALL
 Java_com_vell_vins_VinsUtils_nativeGetLatestEulerAngles(JNIEnv *env, jclass type) {
+    std::lock_guard<std::mutex> lock(lifecycleMutex);
 
-    Matrix3f rot = viewControllerGlobal->getLatestRotation();
-    Eigen::Matrix3f RIC = Utility::ypr2R(Vector3d(0.0f, 90.0f, 0.0f)).cast<float>();
-    rot = rot * RIC;
+    Matrix3f rot = Matrix3f::Identity();
+    if (inited) {
+        const Matrix3f correction = Utility::ypr2R(Vector3d(0.0, 90.0, 0.0)).cast<float>();
+        rot = viewControllerGlobal->getLatestRotation() * correction;
+    }
     Vector3d angles = Utility::R2ypr(rot.cast<double>());
     jfloat retJ[3] = {
             static_cast<jfloat>(angles(0)),
@@ -160,6 +169,7 @@ Java_com_vell_vins_VinsUtils_nativeGetLatestEulerAngles(JNIEnv *env, jclass type
 extern "C"
 JNIEXPORT jboolean JNICALL
 Java_com_vell_vins_VinsUtils_nativeInitSucess(JNIEnv *env, jclass type) {
+    std::lock_guard<std::mutex> lock(lifecycleMutex);
     if (inited) {
         return (jboolean) viewControllerGlobal->initSucess();
     }
@@ -183,6 +193,7 @@ Java_com_vell_vins_VinsUtils_nativeGetInitFailureCount(JNIEnv *env, jclass type)
 extern "C"
 JNIEXPORT void JNICALL
 Java_com_vell_vins_VinsUtils_nativeEnableAR(JNIEnv *env, jclass type, jboolean isAR) {
+    std::lock_guard<std::mutex> lock(lifecycleMutex);
     if (inited) {
         viewControllerGlobal->enableAR(isAR);
     }
@@ -191,7 +202,11 @@ Java_com_vell_vins_VinsUtils_nativeEnableAR(JNIEnv *env, jclass type, jboolean i
 extern "C"
 JNIEXPORT jfloatArray JNICALL
 Java_com_vell_vins_VinsUtils_nativeGetLatestGroundCenter(JNIEnv *env, jclass type) {
-    Vector3f pos = viewControllerGlobal->getLatestGroundCenter();
+    std::lock_guard<std::mutex> lock(lifecycleMutex);
+    Vector3f pos = Vector3f::Zero();
+    if (inited) {
+        pos = viewControllerGlobal->getLatestGroundCenter();
+    }
     jfloat posJ[3] = {
             pos(0), pos(1), pos(2)
     };
@@ -203,11 +218,14 @@ Java_com_vell_vins_VinsUtils_nativeGetLatestGroundCenter(JNIEnv *env, jclass typ
 extern "C"
 JNIEXPORT jfloatArray JNICALL
 Java_com_vell_vins_VinsUtils_nativeGetLatestGPS(JNIEnv *env, jclass type) {
-    Vector3d pos = viewControllerGlobal->getLatestPosition().cast<double>();
-    double latitude;
-    double longitude;
-    double altitude;
-    viewControllerGlobal->globalOptimization->XYZ2GPS(pos.data(), latitude, longitude, altitude);
+    std::lock_guard<std::mutex> lock(lifecycleMutex);
+    double latitude = 0.0;
+    double longitude = 0.0;
+    double altitude = 0.0;
+    if (inited && viewControllerGlobal->globalOptimization != nullptr) {
+        Vector3d pos = viewControllerGlobal->getLatestPosition().cast<double>();
+        viewControllerGlobal->globalOptimization->XYZ2GPS(pos.data(), latitude, longitude, altitude);
+    }
     jfloat posJ[3] = {
             (float) latitude, (float) longitude, (float) altitude
     };
@@ -215,4 +233,29 @@ Java_com_vell_vins_VinsUtils_nativeGetLatestGPS(JNIEnv *env, jclass type) {
     env->SetFloatArrayRegion(ret, 0, 3, posJ);
     return ret;
 
+}
+
+extern "C"
+JNIEXPORT jfloatArray JNICALL
+Java_com_vell_vins_VinsUtils_nativeGetScanVertices(JNIEnv *env, jclass type) {
+    std::lock_guard<std::mutex> lock(lifecycleMutex);
+    const auto points = inited ? viewControllerGlobal->getScanVertices() : std::vector<float>();
+    const auto length = static_cast<jsize>(points.size());
+    jfloatArray result = env->NewFloatArray(length);
+    if (result != nullptr && length > 0) {
+        env->SetFloatArrayRegion(result, 0, length, points.data());
+    }
+    return result;
+}
+
+extern "C"
+JNIEXPORT void JNICALL
+Java_com_vell_vins_VinsUtils_nativeSetMapCamera(JNIEnv *, jclass, jfloat azimuth,
+                                               jfloat elevation, jfloat distance) {
+    std::lock_guard<std::mutex> lock(lifecycleMutex);
+    if (inited) {
+        viewControllerGlobal->virtualCamAzimuth = azimuth;
+        viewControllerGlobal->virtualCamElevation = elevation;
+        viewControllerGlobal->virtualCamDistance = distance;
+    }
 }

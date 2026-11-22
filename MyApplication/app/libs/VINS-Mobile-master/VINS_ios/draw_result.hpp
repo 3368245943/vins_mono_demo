@@ -124,7 +124,8 @@ public:
     void drawAR(cv::Mat &result, vector<Vector3f> &point_cloud, Vector3f P_latest, Matrix3f R_latest);
     void drawGround(cv::Mat &result, vector<Vector3f> &point_cloud, Vector3f P_latest, Matrix3f R_latest);
     void drawBox(cv::Mat &result, Vector3f corner_0, Vector3f corner_x, Vector3f corner_y, Vector3f corner_z, float size, Vector3f P_latest, Matrix3f R_latest, bool inAR);
-    void Reprojection(cv::Mat &result, vector<Vector3f> &point_cloud, const Matrix3f *R_window,const Vector3f *T_window, bool box_in_trajectory);
+    void Reprojection(cv::Mat &result, vector<Vector3f> &point_cloud, const Matrix3f *R_window,const Vector3f *T_window, bool box_in_trajectory,
+                      const vector<cv::Vec3b> *point_colors = nullptr);
     vector<Vector3f> calculate_camera_pose(Vector3f camera_center, Matrix3f Rc, float length);
     cv::Point2f World2VirturCam(Eigen::Vector3f xyz, float &depth);
     void drawBoxVirturCam(cv::Mat &result);
