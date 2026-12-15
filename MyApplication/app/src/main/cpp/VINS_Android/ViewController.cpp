@@ -1,10 +1,57 @@
 #include "ViewController.hpp"
 
 #include <cmath>
+#include <opencv2/video/tracking.hpp>
+#include <opencv2/core/eigen.hpp>
 
 namespace {
-constexpr float kScanVoxelSize = 0.10f;
-constexpr size_t kMaxScanPoints = 12000;
+constexpr float kScanVoxelSize = 0.04f;
+constexpr size_t kMaxScanPoints = 24000;
+constexpr size_t kMaxSupplementaryPoints = 20000;
+constexpr int kScanTrackCount = 600;
+constexpr double kScanTrackInterval = 0.16;
+constexpr double kMinimumScanParallax = 0.99966;
+
+std::array<int, 3> scanVoxel(const Vector3f &point) {
+    return {{static_cast<int>(std::floor(point.x() / kScanVoxelSize)),
+             static_cast<int>(std::floor(point.y() / kScanVoxelSize)),
+             static_cast<int>(std::floor(point.z() / kScanVoxelSize))}};
+}
+
+bool solveCameraPose(const vector<cv::Point3f> &points, const vector<cv::Point2f> &pixels,
+                     Matrix3d &camera_from_world, Vector3d &camera_translation,
+                     size_t &inlier_count) {
+    constexpr size_t min_inliers = 15;
+    if (points.size() < min_inliers || points.size() != pixels.size()) {
+        return false;
+    }
+    cv::Mat rotation_vector, translation_vector, inliers, rotation_matrix;
+    try {
+        if (!cv::solvePnPRansac(points, pixels, cv::Mat::eye(3, 3, CV_64F), cv::noArray(),
+                               rotation_vector, translation_vector, false, 100,
+                               3.0 / FOCUS_LENGTH_X, 0.995, inliers, cv::SOLVEPNP_EPNP) ||
+            inliers.total() < min_inliers || 2 * inliers.total() < points.size()) {
+            return false;
+        }
+        vector<cv::Point2f> inlier_pixels;
+        for (size_t i = 0; i < inliers.total(); ++i) {
+            inlier_pixels.push_back(pixels[inliers.at<int>(static_cast<int>(i))]);
+        }
+        vector<cv::Point2f> hull;
+        cv::convexHull(inlier_pixels, hull);
+        if (hull.size() < 3 || cv::contourArea(hull) < 0.015) {
+            return false;
+        }
+        cv::Rodrigues(rotation_vector, rotation_matrix);
+    } catch (const cv::Exception &e) {
+        LOGE("Scan pose estimation failed: %s", e.what());
+        return false;
+    }
+    cv::cv2eigen(rotation_matrix, camera_from_world);
+    cv::cv2eigen(translation_vector, camera_translation);
+    inlier_count = inliers.total();
+    return camera_from_world.allFinite() && camera_translation.allFinite();
+}
 }
 
 ViewController *ViewController::instance = nullptr;
@@ -176,6 +223,10 @@ void ViewController::processImage(cv::Mat &image, double timeStamp, bool isScree
             return;
         }
         img_msg->header = timeStamp;
+        // The recorder keeps the original 640x480 landscape image. Do not
+        // publish a pose using these intrinsics for a resized input.
+        img_msg->native_recording_geometry_ok = image.cols == 480 && image.rows == 640 &&
+                                                 image.size() == frameSize;
         if (image.size() != frameSize) {
             const cv::Size swappedSize(frameSize.height, frameSize.width);
             if (image.size() == swappedSize) {
@@ -235,6 +286,9 @@ void ViewController::processImage(cv::Mat &image, double timeStamp, bool isScree
             }
             //img_msg callback
             m_buf.lock();
+            if (vins_normal && img_msg_buf.size() < 2) {
+                img_msg->scan_image = image.clone();
+            }
             img_msg_buf.push(img_msg);
             m_buf.unlock();
             con.notify_one();
@@ -306,26 +360,26 @@ void ViewController::processImage(cv::Mat &image, double timeStamp, bool isScree
         }
 
         // Non-preview frames still feed VINS, but do not spend time rebuilding UI output.
-        const bool showMap = renderPointCloud && vins.solver_flag == VINS::NON_LINEAR;
+        const bool showMap = renderPointCloud;
         if (!showMap) {
             if (isScreenRotated)
                 cv::rotate(image, image, cv::ROTATE_180);
         } else {
             vector<ScanPoint> scan_snapshot;
-            vector<Vector3f> trajectory;
-            vector<int> trajectory_segments;
+            vector<ScanPathPoint> path_snapshot;
             std::array<Vector3f, WINDOW_SIZE> window_Ps;
             std::array<Matrix3f, WINDOW_SIZE> window_Rs;
             bool map_ready;
-            Matrix3f scan_rotation;
-            Vector3f scan_translation;
+            map<int, ScanTransform> transforms;
+            bool scan_paused;
+            bool needs_relocalization;
             {
                 std::lock_guard<std::mutex> render_lock(m_render_feedback);
                 scan_snapshot = scan_points;
-                scan_rotation = scan_to_map_rotation;
-                scan_translation = scan_to_map_translation;
-                trajectory = render_path;
-                trajectory_segments = render_path_segments;
+                transforms = scan_transforms;
+                scan_paused = scan_tracking_paused;
+                needs_relocalization = transforms.count(scan_epoch) == 0;
+                path_snapshot = render_path;
                 window_Ps = render_window_Ps;
                 window_Rs = render_window_Rs;
                 map_ready = render_map_ready;
@@ -336,7 +390,7 @@ void ViewController::processImage(cv::Mat &image, double timeStamp, bool isScree
             // is disabled; rendering it here makes a stationary phone continue
             // moving until the next optimization snaps the map back.
 
-            if (!map_ready || trajectory.empty()) {
+            if (!map_ready || path_snapshot.empty()) {
                 if (!map_preview_cache.empty()) {
                     map_preview_cache.copyTo(image);
                     last_frame_is_map = true;
@@ -353,7 +407,8 @@ void ViewController::processImage(cv::Mat &image, double timeStamp, bool isScree
             point_cloud.reserve(scan_snapshot.size());
             point_colors.reserve(scan_snapshot.size());
             for (const ScanPoint &point : scan_snapshot) {
-                point_cloud.push_back(scan_rotation * point.position + scan_translation);
+                const auto &transform = transforms.at(point.epoch);
+                point_cloud.push_back(transform.rotation * point.position + transform.translation);
                 point_colors.push_back(point.color);
                 center += point_cloud.back();
             }
@@ -361,6 +416,15 @@ void ViewController::processImage(cv::Mat &image, double timeStamp, bool isScree
                 center = window_Ps.back();
             } else {
                 center /= static_cast<float>(point_cloud.size());
+            }
+            vector<Vector3f> trajectory;
+            vector<int> trajectory_segments;
+            trajectory.reserve(path_snapshot.size());
+            trajectory_segments.reserve(path_snapshot.size());
+            for (const ScanPathPoint &point : path_snapshot) {
+                const auto &transform = transforms.at(point.epoch);
+                trajectory.push_back(transform.rotation * point.local_position + transform.translation);
+                trajectory_segments.push_back(point.segment);
             }
             vins.drawresult.pose = trajectory;
             vins.drawresult.segment_indexs = trajectory_segments;
@@ -370,7 +434,9 @@ void ViewController::processImage(cv::Mat &image, double timeStamp, bool isScree
             vins.drawresult.phy = virtualCamAzimuth;
             vins.drawresult.Reprojection(vins.image_show, point_cloud,
                                          window_Rs.data(), window_Ps.data(), box_in_trajectory, &point_colors);
-            cv::putText(vins.image_show, "Scan points: " + std::to_string(point_cloud.size()),
+            const char *status = needs_relocalization ? "  |  REVISIT SCANNED AREA"
+                    : scan_paused ? "  |  SCAN PAUSED" : "";
+            cv::putText(vins.image_show, "Scan points: " + std::to_string(point_cloud.size()) + status,
                         cv::Point(12, vins.image_show.rows - 14), cv::FONT_HERSHEY_SIMPLEX,
                         0.48, cv::Scalar(35, 60, 35), 1, cv::LINE_AA);
             cv::Mat tmp2 = vins.image_show;
@@ -397,28 +463,61 @@ void ViewController::processImage(cv::Mat &image, double timeStamp, bool isScree
     TE(ViewController_processImage);
 }
 
-vector<float> ViewController::getScanVertices() {
+vector<float> ViewController::getScanVertices(bool sources, PairAudit *snapshot) {
     std::lock_guard<std::mutex> lock(m_render_feedback);
     vector<float> vertices;
-    vertices.reserve(6 * scan_points.size());
+    vertices.reserve((sources ? 8 : 6) * scan_points.size());
     for (const ScanPoint &point : scan_points) {
-        const Vector3f world = scan_to_map_rotation * point.position + scan_to_map_translation;
+        const auto &transform = scan_transforms.at(point.epoch);
+        const Vector3f world = transform.rotation * point.position + transform.translation;
         vertices.insert(vertices.end(), {world.x(), world.y(), world.z(),
                                          float(point.color[2]), float(point.color[1]), float(point.color[0])});
+        if (sources) {
+            vertices.push_back(point.supplementary ? 1.f : 0.f);
+            vertices.push_back(static_cast<float>(point.epoch));
+        }
+    }
+    if (snapshot && audit.enabled) {
+        *snapshot=audit;
+        for(auto &entry:snapshot->rows) {
+            auto &r=entry.second;
+            if(r.index<0) continue;
+            const auto &tr=scan_transforms.at(entry.first.first);
+            r.exportShift=(tr.rotation.cast<double>()*r.first.x+
+                           tr.translation.cast<double>()-r.initialMap).norm();
+        }
     }
     return vertices;
+}
+
+Vector3f ViewController::getLatestScanPosition() {
+    std::lock_guard<std::mutex> lock(m_render_feedback);
+    Vector3f position = Vector3f::Zero();
+    if (render_map_ready) {
+        position = render_window_Ps.back();
+    }
+    return position;
+}
+
+Matrix3f ViewController::getLatestScanRotation() {
+    std::lock_guard<std::mutex> lock(m_render_feedback);
+    Matrix3f rotation = Matrix3f::Identity();
+    if (render_map_ready) {
+        rotation = render_window_Rs.back();
+    }
+    return rotation;
 }
 
 void ViewController::drawPointCloudOverlay(cv::Mat &image) {
     std::lock_guard<std::mutex> lock(m_render_feedback);
     const size_t count = std::min(feature_tracker->ids.size(), feature_tracker->cur_pts.size());
     for (size_t i = 0; i < count; ++i) {
-        const auto color = mapped_feature_colors.find(feature_tracker->ids[i]);
-        if (color != mapped_feature_colors.end()) {
+        const auto found = mapped_feature_indices.find(feature_tracker->ids[i]);
+        if (found != mapped_feature_indices.end()) {
+            const auto &color = scan_points[found->second].color;
             const cv::Point2f &pixel = feature_tracker->cur_pts[i];
             cv::circle(image, pixel, 5, cv::Scalar(255, 255, 255), 1, cv::LINE_AA);
-            cv::circle(image, pixel, 3, cv::Scalar(color->second[0], color->second[1],
-                                                   color->second[2]), cv::FILLED);
+            cv::circle(image, pixel, 3, cv::Scalar(color[0], color[1], color[2]), cv::FILLED);
         }
     }
 }
@@ -532,6 +631,294 @@ void ViewController::run() {
 
 }
 
+Vector3d ViewController::scanRay(const cv::Point2f &pixel, const ScanCamera &camera) {
+    const Vector3d ray((pixel.x - PX) / FOCUS_LENGTH_X, (pixel.y - PY) / FOCUS_LENGTH_Y, 1.0);
+    return camera.rotation * ray.normalized();
+}
+
+bool ViewController::agreesWithScanPixel(const Vector3d &point, const cv::Point2f &pixel, const ScanCamera &camera) {
+    const Vector3d projected = camera.rotation.transpose() * (point - camera.position);
+    if (projected.z() < 0.25 || projected.z() > 10.0) {
+        return false;
+    }
+    const double dx = FOCUS_LENGTH_X * projected.x() / projected.z() + PX - pixel.x;
+    const double dy = FOCUS_LENGTH_Y * projected.y() / projected.z() + PY - pixel.y;
+    return dx * dx + dy * dy <= 4.0;
+}
+
+void ViewController::seedScanTracks(const cv::Mat &gray, const cv::Mat &color, double timestamp,
+                                   const ScanCamera &camera) {
+    vector<cv::Point2f> corners;
+    cv::goodFeaturesToTrack(gray, corners, kScanTrackCount, 0.01, 7.0);
+    scan_tracks.clear();
+    scan_tracks.reserve(corners.size());
+    for (const auto &pixel : corners) {
+        scan_tracks.push_back({pixel, pixel, color.at<cv::Vec3b>(cvRound(pixel.y), cvRound(pixel.x))});
+    }
+    scan_previous_gray = gray;
+    scan_anchor_time = timestamp;
+    scan_previous_time = timestamp;
+    scan_anchor_camera = camera;
+    scan_previous_camera = camera;
+}
+
+vector<ViewController::ScanPoint> ViewController::trackSupplementaryPoints(const IMG_MSG &observation) {
+    vector<ScanPoint> candidates;
+    if (observation.scan_image.empty() ||
+        observation.header - scan_previous_time < kScanTrackInterval) {
+        return candidates;
+    }
+
+    cv::Mat gray;
+    cv::cvtColor(observation.scan_image, gray, cv::COLOR_BGR2GRAY);
+    const auto find_pose = [&](double timestamp, ScanCamera &camera) {
+        for (int i = 0; i < WINDOW_SIZE; ++i) {
+            if (vins.Headers[i] == timestamp) {
+                camera.rotation = vins.Rs[i] * vins.ric;
+                camera.position = vins.Ps[i] + vins.Rs[i] * vins.tic;
+                return true;
+            }
+        }
+        return false;
+    };
+    ScanCamera current;
+    if (!find_pose(observation.header, current)) {
+        return candidates;
+    }
+    if (scan_tracks.empty() || observation.header - scan_anchor_time > 0.85) {
+        seedScanTracks(gray, observation.scan_image, observation.header, current);
+        return candidates;
+    }
+    // Prefer reoptimized window poses. A marginalized view keeps the last
+    // reliable pose captured for that exact frame until this batch expires.
+    find_pose(scan_anchor_time, scan_anchor_camera);
+    find_pose(scan_previous_time, scan_previous_camera);
+    const ScanCamera &anchor = scan_anchor_camera;
+    const ScanCamera &previous = scan_previous_camera;
+
+    const Vector3d baseline = current.position - anchor.position;
+    const double baseline_length = baseline.norm();
+    if (baseline_length > 0.60) {
+        seedScanTracks(gray, observation.scan_image, observation.header, current);
+        return candidates;
+    }
+
+    vector<cv::Point2f> from, to, backward;
+    from.reserve(scan_tracks.size());
+    for (const ScanTrack &track : scan_tracks) {
+        from.push_back(track.previous);
+    }
+    vector<uchar> forward_status, backward_status;
+    vector<float> error;
+    const cv::Size window(15, 15);
+    cv::calcOpticalFlowPyrLK(scan_previous_gray, gray, from, to, forward_status, error, window, 2);
+    vector<size_t> indices;
+    vector<cv::Point2f> valid_to;
+    for (size_t i = 0; i < to.size(); ++i) {
+        const auto &pixel = to[i];
+        if (forward_status[i] && pixel.x >= 2 && pixel.y >= 2 &&
+            pixel.x < gray.cols - 2 && pixel.y < gray.rows - 2) {
+            indices.push_back(i);
+            valid_to.push_back(pixel);
+        }
+    }
+    if (valid_to.empty()) {
+        seedScanTracks(gray, observation.scan_image, observation.header, current);
+        return candidates;
+    }
+    cv::calcOpticalFlowPyrLK(gray, scan_previous_gray, valid_to, backward,
+                             backward_status, error, window, 2);
+
+    const bool triangulate = scan_anchor_time != scan_previous_time && baseline_length >= 0.055;
+    vector<ScanTrack> remaining;
+    remaining.reserve(indices.size());
+    for (size_t i = 0; i < indices.size(); ++i) {
+        const size_t previous_index = indices[i];
+        const cv::Point2f delta = backward[i] - from[previous_index];
+        if (!backward_status[i] || delta.dot(delta) > 0.64f) {
+            continue;
+        }
+        ScanTrack track = scan_tracks[previous_index];
+        if (triangulate) {
+            const Vector3d first_ray = scanRay(track.first, anchor);
+            const Vector3d last_ray = scanRay(valid_to[i], current);
+            const double alignment = first_ray.dot(last_ray);
+            if (alignment > 0.0 && alignment < kMinimumScanParallax) {
+                const double denominator = 1.0 - alignment * alignment;
+                const double first_dot = first_ray.dot(baseline);
+                const double last_dot = last_ray.dot(baseline);
+                const Vector3d point = 0.5 * (anchor.position +
+                        first_ray * ((first_dot - alignment * last_dot) / denominator) +
+                        current.position + last_ray * ((alignment * first_dot - last_dot) / denominator));
+                if (point.allFinite() && point.cwiseAbs().maxCoeff() < 10000.0 &&
+                    agreesWithScanPixel(point, track.first, anchor) &&
+                    agreesWithScanPixel(point, track.previous, previous) &&
+                    agreesWithScanPixel(point, valid_to[i], current)) {
+                    candidates.push_back({point.cast<float>(), track.color, scan_epoch, true});
+                    continue;
+                }
+            }
+        }
+        track.previous = valid_to[i];
+        remaining.push_back(track);
+    }
+
+    const double age = observation.header - scan_anchor_time;
+    if (remaining.size() < kScanTrackCount / 3 || age > 0.75) {
+        seedScanTracks(gray, observation.scan_image, observation.header, current);
+    } else {
+        scan_tracks.swap(remaining);
+        scan_previous_gray = gray;
+        scan_previous_time = observation.header;
+        scan_previous_camera = current;
+    }
+    return candidates;
+}
+
+void ViewController::insertScanPoint(const ScanPoint &point, const ScanTransform &transform, int feature_id) {
+    if (feature_id >= 0 && mapped_feature_indices.count(feature_id) != 0) {
+        return;
+    }
+    const auto voxel = scanVoxel(point.position);
+    const auto occupied = scan_voxels.find(voxel);
+    if (occupied != scan_voxels.end()) {
+        const size_t index = occupied->second;
+        if (feature_id >= 0 && scan_points[index].supplementary) {
+            scan_points[index] = point;
+            mapped_feature_indices.emplace(feature_id, index);
+        }
+        return;
+    }
+    const size_t capacity = point.supplementary ? kMaxSupplementaryPoints : kMaxScanPoints;
+    if (scan_points.size() >= capacity || archived_scan_voxels.count(
+            scanVoxel(transform.rotation * point.position + transform.translation)) != 0) {
+        return;
+    }
+    const size_t index = scan_points.size();
+    scan_points.push_back(point);
+    scan_voxels.emplace(voxel, index);
+    if (feature_id >= 0) {
+        mapped_feature_indices.emplace(feature_id, index);
+    }
+}
+
+ViewController::ScanPoseCheck ViewController::checkScanPose(const IMG_MSG &observation,
+                                                          const ScanTransform &local_to_map) {
+    vector<cv::Point3f> points;
+    vector<cv::Point2f> pixels;
+    {
+        std::lock_guard<std::mutex> lock(m_render_feedback);
+        for (const auto &feature : observation.point_clouds) {
+            const auto mapped = mapped_feature_indices.find(feature.first);
+            if (mapped == mapped_feature_indices.end()) {
+                continue;
+            }
+            const ScanPoint &point = scan_points[mapped->second];
+            const auto &transform = scan_transforms.at(point.epoch);
+            const Vector3f world = transform.rotation * point.position + transform.translation;
+            points.emplace_back(world.x(), world.y(), world.z());
+            pixels.emplace_back(feature.second.x(), feature.second.y());
+        }
+    }
+
+    Matrix3d camera_from_map;
+    Vector3d camera_translation;
+    size_t inliers = 0;
+    if (!solveCameraPose(points, pixels, camera_from_map, camera_translation, inliers)) {
+        return ScanPoseCheck::Unavailable;
+    }
+    const Matrix3d visual_rotation = camera_from_map.transpose() * vins.ric.transpose();
+    const Vector3d visual_position = -camera_from_map.transpose() * camera_translation
+                                     - visual_rotation * vins.tic;
+    const Vector3d estimated_position = local_to_map.rotation.cast<double>() * vins.Ps[WINDOW_SIZE - 1]
+                                      + local_to_map.translation.cast<double>();
+    const Matrix3d estimated_rotation = local_to_map.rotation.cast<double>() * vins.Rs[WINDOW_SIZE - 1];
+    const double distance = (estimated_position - visual_position).norm();
+    const double angle = Quaterniond(estimated_rotation).angularDistance(Quaterniond(visual_rotation));
+    if (distance > 0.5) {
+        if (scan_pose_disagreement_frames == 0) {
+            LOGI("Scan paused: map pose mismatch %.2f m, %.1f degrees (%zu inliers)",
+                 distance, angle * 180.0 / M_PI, inliers);
+        }
+        return ScanPoseCheck::Disagrees;
+    }
+    return ScanPoseCheck::Consistent;
+}
+
+void ViewController::startCameraPoseRecording() {
+    std::lock_guard<std::mutex> lock(recording_pose_mutex);
+    recorded_poses.clear();
+    last_recorded_pose_time = 0.0;
+    last_recorded_pose_epoch = -1;
+    recording_poses = true;
+}
+
+vector<double> ViewController::finishCameraPoseRecording() {
+    std::lock_guard<std::mutex> lock(recording_pose_mutex);
+    recording_poses = false;
+    vector<double> result;
+    result.swap(recorded_poses);
+    return result;
+}
+
+void ViewController::recordCameraPose(const IMG_MSG &observation) {
+    constexpr int index = WINDOW_SIZE - 1;
+    if (!observation.native_recording_geometry_ok ||
+        vins.solver_flag != VINS::NON_LINEAR || !vins.scan_tracking_reliable ||
+        !vins.solver_solution_usable || !std::isfinite(observation.header) ||
+        vins.Headers[index] != observation.header) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(recording_pose_mutex);
+    constexpr size_t max_pose_values = 18 * 15000;
+    if (!recording_poses || recorded_poses.size() >= max_pose_values ||
+        observation.header <= last_recorded_pose_time) {
+        return;
+    }
+    const bool same_epoch = scan_epoch == last_recorded_pose_epoch;
+    if (same_epoch && observation.header - last_recorded_pose_time < 0.25) {
+        return;
+    }
+    const Matrix3d &R_w_i = vins.Rs[index];
+    const Vector3d t_w_c = vins.Ps[index] + R_w_i * vins.tic;
+    // The JNI frontend rotates the recorded landscape frame 90 deg CW.
+    // This rotation brings an original JPEG ray into tracker-camera axes.
+    Matrix3d R_tracker_from_jpeg;
+    R_tracker_from_jpeg << 0, -1, 0, 1, 0, 0, 0, 0, 1;
+    const Matrix3d R_w_c = R_w_i * vins.ric * R_tracker_from_jpeg;
+    if (!t_w_c.allFinite() || !R_w_c.allFinite() ||
+        std::abs(R_w_c.determinant() - 1.0) > 1e-3) {
+        return;
+    }
+    Eigen::Quaterniond q_w_c(R_w_c);
+    q_w_c.normalize();
+#if !defined(VINS_REC_STATIONARY_DIAGNOSTIC) || !VINS_REC_STATIONARY_DIAGNOSTIC
+    if (same_epoch && (t_w_c - last_recorded_camera_position).norm() < 0.03 &&
+        q_w_c.angularDistance(last_recorded_camera_rotation) < 0.0872664626) {
+        return;
+    }
+#endif
+    // Local VIO coordinates (metres), NOT time-varying global loop corrections.
+    // Unrotate the tracker intrinsics back into the 640x480 JPEG coordinates.
+    const double portrait_fx = FOCUS_LENGTH_X;
+    const double portrait_fy = FOCUS_LENGTH_Y;
+    const double portrait_cx = PX;
+    const double portrait_cy = PY;
+    recorded_poses.insert(recorded_poses.end(), {
+            observation.header, static_cast<double>(scan_epoch),
+            t_w_c.x(), t_w_c.y(), t_w_c.z(),
+            q_w_c.x(), q_w_c.y(), q_w_c.z(), q_w_c.w(),
+            portrait_fy, portrait_fx, portrait_cy, 479.0 - portrait_cx,
+            640.0, 480.0,
+            static_cast<double>(vins.f_manager.last_track_num),
+            static_cast<double>(vins.visual_factor_num),
+            vins.final_cost});
+    last_recorded_pose_time = observation.header;
+    last_recorded_pose_epoch = scan_epoch;
+    last_recorded_camera_position = t_w_c;
+    last_recorded_camera_rotation = q_w_c;
+}
+
 void ViewController::process() {
 //-(void)process
 //{
@@ -561,19 +948,93 @@ void ViewController::process() {
         //__android_log_print(ANDROID_LOG_INFO, APPNAME, "Image timestamp = %lf",img_msg->header);
         double header = img_msg->header;
         TS(process_image);
+        const bool was_tracking = vins.solver_flag == VINS::NON_LINEAR;
+        if (audit.enabled) {
+            std::lock_guard<std::mutex> guard(m_render_feedback);
+            const bool valid=was_tracking && vins.scan_tracking_reliable && current_time==header;
+            if (valid) {
+                audit.next(scan_epoch,true,vins.Rs[WINDOW_SIZE]*vins.ric,
+                    vins.Ps[WINDOW_SIZE]+vins.Rs[WINDOW_SIZE]*vins.tic,
+                    image,FOCUS_LENGTH_X,FOCUS_LENGTH_Y);
+            } else {
+                ++audit.frame;
+                audit.pending.clear();
+            }
+        }
         vins.processImage(image, header, waiting_lists);
         TE(process_image);
 
-        if (vins.solver_flag == VINS::INITIAL) {
-            std::lock_guard<std::mutex> render_lock(m_render_feedback);
-            scan_points.clear();
-            scan_voxels.clear();
-            mapped_feature_colors.clear();
-            render_path.clear();
-            render_path_segments.clear();
-            render_map_ready = false;
-            map_preview_cache.release();
+        if (vins.solver_flag == VINS::NON_LINEAR && vins.scan_tracking_reliable) {
+            ScanTransform previous_alignment;
+            bool has_map_alignment = false;
+            {
+                std::lock_guard<std::mutex> lock(m_render_feedback);
+                const auto found = scan_transforms.find(scan_epoch);
+                if (found != scan_transforms.end()) {
+                    previous_alignment = found->second;
+                    has_map_alignment = true;
+                }
+            }
+            const auto pose_check = has_map_alignment ? checkScanPose(*img_msg, previous_alignment)
+                                                      : ScanPoseCheck::Unavailable;
+            if (pose_check == ScanPoseCheck::Consistent) {
+                scan_pose_disagreement_frames = 0;
+            } else if (pose_check == ScanPoseCheck::Disagrees) {
+                if (scan_pose_disagreement_frames++ == 0) {
+                    scan_pose_disagreement_since = header;
+                }
+            }
+            if (scan_pose_disagreement_frames > 0) {
+                vins.scan_tracking_reliable = false;
+                if (scan_pose_disagreement_frames >= 5 ||
+                    header - scan_pose_disagreement_since >= 2.0) {
+                    LOGI("VINS reinitializing after persistent disagreement with mapped landmarks");
+                    vins.failure_occur = true;
+                    vins.clearState();
+                }
+            }
         }
+
+        if (vins.solver_flag == VINS::INITIAL) {
+            if (header - last_init_diagnostic_time >= 1.0) {
+                last_init_diagnostic_time = header;
+                LOGI("VINS init stage=%d progress=%d tracked=%d translation_parallax=%d px cost=%.2f residuals=%d",
+                     static_cast<int>(vins.init_status), vins.initProgress, vins.f_manager.last_track_num,
+                     vins.parallax_num_view, vins.final_cost, vins.solver_residual_count);
+            }
+            scan_pose_disagreement_frames = 0;
+            scan_tracks.clear();
+            {
+                std::lock_guard<std::mutex> render_lock(m_render_feedback);
+                scan_tracking_paused = render_map_ready;
+                if (was_tracking) {
+                    for (const ScanPoint &point : scan_points) {
+                        if (point.epoch == scan_epoch) {
+                            const auto &transform = scan_transforms.at(point.epoch);
+                            archived_scan_voxels.insert(
+                                    scanVoxel(transform.rotation * point.position + transform.translation));
+                        }
+                    }
+                    scan_voxels.clear();
+                    ++scan_epoch;
+                    ++segmentation_index;
+                    if (scan_points.empty()) {
+                        // There is no environment map to align to. Let the next
+                        // successful initialization establish the first map.
+                        scan_transforms.clear();
+                        render_path.clear();
+                        render_map_ready = false;
+                    } else {
+                        LOGI("Retained scan with %zu points, tracking epoch %d",
+                             scan_points.size(), scan_epoch);
+                    }
+                }
+            }
+            std::lock_guard<std::mutex> depth_lock(m_depth_feedback);
+            solved_features.clear();
+        }
+
+        recordCameraPose(*img_msg);
 
         // Android does not use the original iOS showInputView callback. Promote
         // the completed VINS state here so rendering and pose output begin.
@@ -603,6 +1064,8 @@ void ViewController::process() {
                          ? vins.visual_cost / vins.visual_factor_num : -1.0,
                  vins.visual_factor_num, vins.final_cost);
             vector<std::pair<int, ScanPoint>> scan_candidates;
+            struct Fit { PairAudit::Sample sample; Vector3d center,axis; };
+            vector<Fit> fits;
             m_depth_feedback.lock();
             solved_vins.header = vins.Headers[WINDOW_SIZE - 1];
             solved_vins.Ba = vins.Bas[WINDOW_SIZE - 1];
@@ -628,23 +1091,50 @@ void ViewController::process() {
                 tmp_feature.position = vins.r_drift * local_point + vins.t_drift;
                 const auto color = img_msg->feature_colors.find(it_per_id.feature_id);
                 const int last_frame = imu_i + it_per_id.used_num - 1;
-                if (it_per_id.used_num >= 4 && last_frame <= WINDOW_SIZE
-                    && color != img_msg->feature_colors.end()
-                    && it_per_id.estimated_depth >= 0.2 && it_per_id.estimated_depth <= 20.0
-                    && local_point.allFinite() && local_point.cwiseAbs().maxCoeff() < 10000.0) {
-                    const Matrix3d first_rotation = vins.Rs[imu_i] * vins.ric;
-                    const Matrix3d last_rotation = vins.Rs[last_frame] * vins.ric;
-                    const Vector3d last_center = vins.Ps[last_frame] + vins.Rs[last_frame] * vins.tic;
-                    const Vector3d in_last_camera = last_rotation.transpose() * (local_point - last_center);
-                    const Vector3d &last_ray = it_per_id.feature_per_frame.back().point;
-                    const double ray_alignment = (first_rotation * pts_i.normalized())
-                            .dot(last_rotation * last_ray.normalized());
-                    if (in_last_camera.z() > 0.2 && ray_alignment < 0.99966) {
-                        const double dx = (in_last_camera.x() / in_last_camera.z() - last_ray.x()) * FOCUS_LENGTH_X;
-                        const double dy = (in_last_camera.y() / in_last_camera.z() - last_ray.y()) * FOCUS_LENGTH_Y;
-                        if (dx * dx + dy * dy <= 16.0) {
-                            scan_candidates.emplace_back(it_per_id.feature_id,
-                                    ScanPoint{local_point.cast<float>(), color->second});
+                if (vins.scan_tracking_reliable && it_per_id.used_num >= 4 &&
+                    last_frame <= WINDOW_SIZE && color != img_msg->feature_colors.end() &&
+                    it_per_id.estimated_depth >= 0.2 && it_per_id.estimated_depth <= 20.0 &&
+                    local_point.allFinite() && local_point.cwiseAbs().maxCoeff() < 10000.0) {
+                    const Vector3d first_ray = vins.Rs[imu_i] * vins.ric * pts_i.normalized();
+                    int consistent_views = 0;
+                    bool sufficient_parallax = false;
+                    double sumSquared=0, minCos=1;
+                    for (int frame = imu_i + 1; frame <= last_frame; ++frame) {
+                        const Matrix3d camera_rotation = vins.Rs[frame] * vins.ric;
+                        const Vector3d camera_center = vins.Ps[frame] + vins.Rs[frame] * vins.tic;
+                        const Vector3d predicted = camera_rotation.transpose() * (local_point - camera_center);
+                        if (predicted.z() <= 0.2) {
+                            continue;
+                        }
+                        const Vector3d &ray = it_per_id.feature_per_frame[frame - imu_i].point;
+                        const double dx = (predicted.x() / predicted.z() - ray.x()) * FOCUS_LENGTH_X;
+                        const double dy = (predicted.y() / predicted.z() - ray.y()) * FOCUS_LENGTH_Y;
+                        if (dx * dx + dy * dy <= 9.0) {
+                            ++consistent_views;
+                            if (audit.enabled) {
+                                sumSquared+=dx*dx+dy*dy;
+                                minCos=std::min(minCos,first_ray.dot(camera_rotation*ray.normalized()));
+                            }
+                            sufficient_parallax |= first_ray.dot(camera_rotation * ray.normalized()) < 0.99939;
+                        }
+                    }
+                    if (sufficient_parallax && consistent_views >= 3 &&
+                        4 * consistent_views >= 3 * (it_per_id.used_num - 1)) {
+                        scan_candidates.emplace_back(it_per_id.feature_id,
+                                ScanPoint{local_point.cast<float>(), color->second, scan_epoch});
+                        if (audit.enabled) {
+                            Fit f;
+                            auto &s=f.sample;
+                            s.frame=audit.frame;
+                            s.x=scan_candidates.back().second.position.cast<double>();
+                            s.views=it_per_id.used_num;
+                            s.valid=consistent_views;
+                            s.z=it_per_id.estimated_depth;
+                            s.angle=std::acos(std::max(-1.,minCos))*180./M_PI;
+                            s.fit=std::sqrt(sumSquared/consistent_views);
+                            f.center=vins.Ps[imu_i]+vins.Rs[imu_i]*vins.tic;
+                            f.axis=(vins.Rs[imu_i]*vins.ric).col(2);
+                            fits.push_back(f);
                         }
                     }
                 }
@@ -653,44 +1143,65 @@ void ViewController::process() {
             }
             m_depth_feedback.unlock();
 
+            bool track_scan_points;
+            {
+                std::lock_guard<std::mutex> lock(m_render_feedback);
+                track_scan_points = vins.scan_tracking_reliable &&
+                        (scan_transforms.empty() || scan_transforms.count(scan_epoch) != 0) &&
+                        scan_points.size() < kMaxSupplementaryPoints;
+            }
+            vector<ScanPoint> supplementary;
+            if (track_scan_points) {
+                supplementary = trackSupplementaryPoints(*img_msg);
+            } else {
+                scan_tracks.clear();
+            }
             {
                 std::lock_guard<std::mutex> render_lock(m_render_feedback);
-                scan_to_map_rotation = vins.correct_Rs[0] * vins.Rs[0].transpose().cast<float>();
-                scan_to_map_translation =
-                        vins.correct_Ps[0] - scan_to_map_rotation * vins.Ps[0].cast<float>();
-                for (const auto &candidate : scan_candidates) {
-                    if (scan_points.size() >= kMaxScanPoints) {
-                        break;
-                    }
-                    if (mapped_feature_colors.count(candidate.first) != 0) {
-                        continue;
-                    }
-                    const Vector3f &point = candidate.second.position;
-                    const std::array<int, 3> voxel = {{
-                            static_cast<int>(std::floor(point.x() / kScanVoxelSize)),
-                            static_cast<int>(std::floor(point.y() / kScanVoxelSize)),
-                            static_cast<int>(std::floor(point.z() / kScanVoxelSize))
-                    }};
-                    if (scan_voxels.insert(voxel).second) {
-                        scan_points.push_back(candidate.second);
-                        mapped_feature_colors.emplace(candidate.first, candidate.second.color);
-                    }
+                if (!render_map_ready && scan_transforms.empty() && vins.scan_tracking_reliable) {
+                    scan_transforms.emplace(scan_epoch, ScanTransform{});
                 }
-                for (int i = 0; i < WINDOW_SIZE; ++i) {
-                    render_window_Ps[i] = vins.correct_Ps[i];
-                    render_window_Rs[i] = vins.correct_Rs[i];
-                }
-                const Vector3f current_P = render_window_Ps.back();
-                if (render_path.empty() || (current_P - render_path.back()).norm() > 0.01f) {
-                    render_path.push_back(current_P);
-                    render_path_segments.push_back(segmentation_index);
-                    if (render_path.size() > 2000) {
-                        render_path.erase(render_path.begin(), render_path.begin() + 200);
-                        render_path_segments.erase(render_path_segments.begin(),
-                                                   render_path_segments.begin() + 200);
+                auto alignment = scan_transforms.find(scan_epoch);
+                scan_tracking_paused = !vins.scan_tracking_reliable || alignment == scan_transforms.end();
+                if (!scan_tracking_paused) {
+                    ScanTransform &transform = alignment->second;
+                    if (scan_transforms.size() == 1) {
+                        transform.rotation = vins.correct_Rs[0] * vins.Rs[0].transpose().cast<float>();
+                        transform.translation = vins.correct_Ps[0] - transform.rotation * vins.Ps[0].cast<float>();
                     }
+                    for (const auto &candidate : scan_candidates) {
+                        insertScanPoint(candidate.second, transform, candidate.first);
+                        if (audit.enabled) {
+                            const auto &f=fits[&candidate-scan_candidates.data()];
+                            auto it=mapped_feature_indices.find(candidate.first);
+                            int index=-1;
+                            if (it!=mapped_feature_indices.end() && scan_points[it->second].epoch==scan_epoch)
+                                index=static_cast<int>(it->second);
+                            audit.candidate(scan_epoch,candidate.first,index,f.sample,f.center,f.axis,
+                                transform.rotation.cast<double>(),transform.translation.cast<double>());
+                        }
+                    }
+                    for (const auto &point : supplementary) {
+                        insertScanPoint(point, transform);
+                    }
+                    if (!supplementary.empty()) {
+                        LOGI("Scan supplementary candidates %zu, map points %zu",
+                             supplementary.size(), scan_points.size());
+                    }
+                    for (int i = 0; i < WINDOW_SIZE; ++i) {
+                        render_window_Ps[i] = transform.rotation * vins.Ps[i].cast<float>() + transform.translation;
+                        render_window_Rs[i] = transform.rotation * vins.Rs[i].cast<float>();
+                    }
+                    const Vector3f current_local = vins.Ps[WINDOW_SIZE - 1].cast<float>();
+                    if (render_path.empty() || render_path.back().segment != segmentation_index ||
+                        (current_local - render_path.back().local_position).norm() > 0.01f) {
+                        render_path.push_back({current_local, scan_epoch, segmentation_index});
+                        if (render_path.size() > 2000) {
+                            render_path.erase(render_path.begin(), render_path.begin() + 200);
+                        }
+                    }
+                    render_map_ready = true;
                 }
-                render_map_ready = true;
             }
         }
 
@@ -703,12 +1214,6 @@ void ViewController::process() {
                 vins_data_cache.R = vins.correct_Rs[WINDOW_SIZE - 1];
                 vins_pool.push(vins_data_cache);
             } else if (vins.failure_occur == true) {
-                vins.drawresult.change_color = true;
-                vins.drawresult.indexs.push_back(vins.drawresult.pose.size());
-                segmentation_index++;
-                keyframe_database.max_seg_index++;
-                keyframe_database.cur_seg_index = keyframe_database.max_seg_index;
-
                 while (!vins_pool.empty())
                     vins_pool.pop();
             }
@@ -717,13 +1222,9 @@ void ViewController::process() {
          *** start build keyframe database for loop closure
          **/
         if (LOOP_CLOSURE) {
-            static bool first_frame = true;
-            if (vins.solver_flag != vins.NON_LINEAR)
-                first_frame = true;
             if (vins.marginalization_flag == vins.MARGIN_OLD &&
-                vins.solver_flag == vins.NON_LINEAR && !image_buf_loop.empty()) {
-                first_frame = false;
-                if (!first_frame && keyframe_freq % LOOP_FREQ == 0) {
+                vins.solver_flag == vins.NON_LINEAR && vins.scan_tracking_reliable) {
+                if (keyframe_freq % LOOP_FREQ == 0) {
                     keyframe_freq = 0;
                     /**
                      ** save the newest keyframe to the keyframe database
@@ -737,13 +1238,15 @@ void ViewController::process() {
                         image_buf_loop.pop();
                     }
                     //assert(vins.Headers[WINDOW_SIZE - 2] == image_buf_loop.front().second);
-                    if (vins.Headers[WINDOW_SIZE - 2] == image_buf_loop.front().second) {
+                    if (!image_buf_loop.empty() &&
+                        vins.Headers[WINDOW_SIZE - 2] == image_buf_loop.front().second) {
                         const std::string pattern_file = configDir + "/brief_pattern.yml";
                         KeyFrame *keyframe = new KeyFrame(vins.Headers[WINDOW_SIZE - 2],
                                                           global_frame_cnt, T_w_i, R_w_i,
                                                           image_buf_loop.front().first,
                                                           pattern_file,
                                                           keyframe_database.cur_seg_index);
+                        keyframe->scan_epoch = scan_epoch;
                         keyframe->setExtrinsic(vins.tic, vins.ric);
                         /*
                          ** we still need save the measurement to the keyframe(not database) for add connection with looped old pose
@@ -756,13 +1259,15 @@ void ViewController::process() {
                     }
                     m_image_buf_loop.unlock();
 
-                } else {
-                    first_frame = false;
                 }
                 // update loop info
                 for (int i = 0; i < WINDOW_SIZE; i++) {
-                    if (vins.Headers[i] == vins.front_pose.header) {
+                    if (!vins.front_pose.measurements.empty() &&
+                        vins.Headers[i] == vins.front_pose.header) {
                         KeyFrame *cur_kf = keyframe_database.getKeyframe(vins.front_pose.cur_index);
+                        if (cur_kf == nullptr || cur_kf->scan_epoch != scan_epoch) {
+                            break;
+                        }
                         if (abs(vins.front_pose.relative_yaw) > 30.0 ||
                             vins.front_pose.relative_t.norm() > 10.0) {
                             printf("Wrong loop\n");
@@ -829,9 +1334,10 @@ void ViewController::loopDetectionLoop() {
 
         bool loop_succ = false;
         if (loop_check_cnt < global_frame_cnt) {
-            KeyFrame *cur_kf = keyframe_database.getLastKeyframe();
-            //assert(loop_check_cnt == cur_kf->global_index);
-            loop_check_cnt++;
+            KeyFrame *cur_kf = keyframe_database.getKeyframe(loop_check_cnt++);
+            if (cur_kf == nullptr) {
+                continue;
+            }
             cur_kf->check_loop = 1;
 
             cv::Mat current_image;
@@ -857,9 +1363,9 @@ void ViewController::loopDetectionLoop() {
             TE(Loop_Detection);
             if (loop_succ) {
                 KeyFrame *old_kf = keyframe_database.getKeyframe(old_index);
-                if (old_kf == NULL) {
-                    printf("NO such %dth frame in keyframe_database\n", old_index);
-                    assert(false);
+                if (old_kf == nullptr) {
+                    cur_kf->image.release();
+                    continue;
                 }
                 printf("loop succ with %drd image\n", old_index);
                 assert(old_index != -1);
@@ -873,9 +1379,12 @@ void ViewController::loopDetectionLoop() {
                 measurements_cur = cur_kf->measurements;
                 features_id = cur_kf->features_id;
 
-                if (measurements_old_norm.size() > MIN_LOOP_NUM) {
+                if (cur_kf->scan_epoch != old_kf->scan_epoch) {
+                    recoverScanAlignment(*cur_kf, *old_kf, measurements_old_norm);
+                } else if (cur_kf->scan_epoch == 0 && measurements_old_norm.size() > MIN_LOOP_NUM) {
                     Quaterniond Q_loop_old(R_w_i_old);
-                    RetriveData retrive_data;
+                    RetriveData retrive_data{};
+                    retrive_data.old_index = old_index;
                     retrive_data.cur_index = cur_kf->global_index;
                     retrive_data.header = cur_kf->header;
                     retrive_data.P_old = T_w_i_old;
@@ -883,7 +1392,10 @@ void ViewController::loopDetectionLoop() {
                     retrive_data.use = true;
                     retrive_data.measurements = measurements_old_norm;
                     retrive_data.features_ids = features_id;
-                    vins.retrive_pose_data = (retrive_data);
+                    {
+                        std::lock_guard<std::mutex> lock(vins.loop_data_mutex);
+                        vins.retrive_pose_data = std::move(retrive_data);
+                    }
 
                     //cout << "old pose " << T_w_i_old.transpose() << endl;
                     //cout << "refinded pose " << T_w_i_refine.transpose() << endl;
@@ -892,6 +1404,33 @@ void ViewController::loopDetectionLoop() {
                     keyframe_database.addLoop(old_index);
                     old_kf->is_looped = 1;
                     loop_old_index = old_index;
+                }
+            }
+            bool waiting_for_alignment;
+            {
+                std::lock_guard<std::mutex> lock(m_render_feedback);
+                waiting_for_alignment = cur_kf->scan_epoch == scan_epoch &&
+                        !scan_transforms.empty() && scan_transforms.count(scan_epoch) == 0;
+            }
+            if (waiting_for_alignment && loop_check_cnt % 3 == 0) {
+                int attempts = 0;
+                for (int index = cur_kf->global_index - 1; index >= 0 && attempts < 8; --index) {
+                    KeyFrame *reference = keyframe_database.getKeyframe(index);
+                    if (reference == nullptr || reference->scan_epoch == cur_kf->scan_epoch ||
+                        reference->descriptors.empty()) {
+                        continue;
+                    }
+                    ++attempts;
+                    cur_kf->measurements = cur_kf->measurements_origin;
+                    cur_kf->point_clouds = cur_kf->point_clouds_origin;
+                    cur_kf->features_id = cur_kf->features_id_origin;
+                    measurements_old.clear();
+                    measurements_old_norm.clear();
+                    cur_kf->findConnectionWithOldFrame(reference, cur_pts, old_pts,
+                                                       measurements_old, measurements_old_norm);
+                    if (recoverScanAlignment(*cur_kf, *reference, measurements_old_norm)) {
+                        break;
+                    }
                 }
             }
             cur_kf->image.release();
@@ -906,6 +1445,65 @@ void ViewController::loopDetectionLoop() {
     //[self process_loop_detection];
 }
 
+bool ViewController::recoverScanAlignment(KeyFrame &current, KeyFrame &reference,
+                                          const vector<cv::Point2f> &reference_pixels) {
+    ScanTransform reference_transform;
+    {
+        std::lock_guard<std::mutex> lock(m_render_feedback);
+        const auto found = scan_transforms.find(reference.scan_epoch);
+        if (current.scan_epoch != scan_epoch || scan_transforms.count(scan_epoch) != 0 ||
+            found == scan_transforms.end()) {
+            return false;
+        }
+        reference_transform = found->second;
+    }
+
+    vector<cv::Point3f> points;
+    vector<cv::Point2f> pixels;
+    const size_t count = std::min(current.point_clouds.size(), reference_pixels.size());
+    for (size_t i = 0; i < count; ++i) {
+        const Vector3d &point = current.point_clouds[i];
+        const cv::Point2f &pixel = reference_pixels[i];
+        if (point.allFinite() && std::isfinite(pixel.x) && std::isfinite(pixel.y)) {
+            points.emplace_back(point.x(), point.y(), point.z());
+            pixels.push_back(pixel);
+        }
+    }
+    Matrix3d camera_from_local;
+    Vector3d camera_translation;
+    size_t inlier_count = 0;
+    if (!solveCameraPose(points, pixels, camera_from_local, camera_translation, inlier_count)) {
+        return false;
+    }
+    const Matrix3d local_imu_rotation = camera_from_local.transpose() * reference.qic.transpose();
+    const Vector3d local_imu_position = -camera_from_local.transpose() * camera_translation
+                                      - local_imu_rotation * reference.tic;
+    Vector3d reference_position;
+    Matrix3d reference_rotation;
+    reference.getOriginPose(reference_position, reference_rotation);
+    reference_position = (reference_transform.rotation.cast<double>() * reference_position
+                         + reference_transform.translation.cast<double>()).eval();
+    reference_rotation = (reference_transform.rotation.cast<double>() * reference_rotation).eval();
+
+    const Vector3d rotation_delta = Utility::R2ypr(reference_rotation * local_imu_rotation.transpose());
+    if (!rotation_delta.allFinite() || !local_imu_position.allFinite() ||
+        std::abs(rotation_delta.y()) > 12.0 || std::abs(rotation_delta.z()) > 12.0) {
+        return false;
+    }
+    ScanTransform alignment;
+    alignment.rotation = Utility::ypr2R(Vector3d(rotation_delta.x(), 0, 0)).cast<float>();
+    alignment.translation = reference_position.cast<float>() - alignment.rotation * local_imu_position.cast<float>();
+    if (!alignment.translation.allFinite()) {
+        return false;
+    }
+    std::lock_guard<std::mutex> lock(m_render_feedback);
+    if (current.scan_epoch == scan_epoch && scan_transforms.emplace(scan_epoch, alignment).second) {
+        LOGI("Scan relocalized against keyframe %d with %zu inliers", reference.global_index, inlier_count);
+        return true;
+    }
+    return false;
+}
+
 void ViewController::globalPoseGraphLoop() {
 //-(void)globalLoopThread{
     while (!globalLoopThread_isCancelled) // while (![[NSThread currentThread] isCancelled])
@@ -917,8 +1515,12 @@ void ViewController::globalPoseGraphLoop() {
             keyframe_database.optimize4DoFLoopPoseGraph(kf_global_index,
                                                         loop_correct_t,
                                                         loop_correct_r);
-            vins.t_drift = loop_correct_t;
-            vins.r_drift = loop_correct_r;
+            {
+                std::lock_guard<std::mutex> lock(vins.loop_data_mutex);
+                vins.pending_drift_translation = loop_correct_t;
+                vins.pending_drift_rotation = loop_correct_r;
+                vins.has_pending_drift = true;
+            }
             TE(globalPoseGraph);
             std::this_thread::sleep_for(
                     std::chrono::milliseconds(1170)); // [NSThread sleepForTimeInterval:1.17];

@@ -15,32 +15,67 @@ import java.nio.ByteBuffer;
 import java.util.Arrays;
 
 public class ImageUtils {
-    static {
-        System.loadLibrary("opencv_java3");
-    }
+    private static final ThreadLocal<byte[]> packedFrames = new ThreadLocal<>();
 
     public static Mat getMatFromImage(final Image image) {
-        int w = image.getWidth();
-        int h = image.getHeight();
-
-        Mat originMat = new Mat();
+        int width = image.getWidth();
+        int height = image.getHeight();
         Image.Plane[] planes = image.getPlanes();
-        assert (planes.length == 3);
-        assert (image.getFormat() == ImageFormat.YUV_420_888);
+        if (image.getFormat() != ImageFormat.YUV_420_888 || planes.length != 3
+                || (width & 1) != 0 || (height & 1) != 0) {
+            throw new IllegalArgumentException("Expected an even-sized YUV_420_888 image");
+        }
 
-        // see also https://developer.android.com/reference/android/graphics/ImageFormat.html#YUV_420_888
-        // Y plane (0) non-interleaved => stride == 1; U/V plane interleaved => stride == 2
-        assert (planes[0].getPixelStride() == 1);
-        assert (planes[1].getPixelStride() == 2);
-        assert (planes[2].getPixelStride() == 2);
+        int lumaBytes = width * height;
+        int frameBytes = lumaBytes + lumaBytes / 2;
+        byte[] frame = packedFrames.get();
+        if (frame == null || frame.length != frameBytes) {
+            frame = new byte[frameBytes];
+            packedFrames.set(frame);
+        }
 
-        ByteBuffer y_plane = planes[0].getBuffer();
-        ByteBuffer uv_plane = planes[1].getBuffer();
-        Mat y_mat = new Mat(h, w, CvType.CV_8UC1, y_plane);
-        Mat uv_mat = new Mat(h / 2, w / 2, CvType.CV_8UC2, uv_plane);
-        Imgproc.cvtColorTwoPlane(y_mat, uv_mat, originMat, Imgproc.COLOR_YUV2BGR_NV21);
+        copyPlane(planes[0], width, height, frame, 0, 1);
+        // YUV_420_888 planes are Y, U, V. NV21 stores V followed by U.
+        copyPlane(planes[2], width / 2, height / 2, frame, lumaBytes, 2);
+        copyPlane(planes[1], width / 2, height / 2, frame, lumaBytes + 1, 2);
 
-        return originMat;
+        Mat yuv = new Mat(height + height / 2, width, CvType.CV_8UC1);
+        Mat bgr = new Mat();
+        try {
+            yuv.put(0, 0, frame);
+            Imgproc.cvtColor(yuv, bgr, Imgproc.COLOR_YUV2BGR_NV21);
+            return bgr;
+        } catch (RuntimeException e) {
+            bgr.release();
+            throw e;
+        } finally {
+            yuv.release();
+        }
+    }
+
+    private static void copyPlane(Image.Plane plane, int width, int height, byte[] output,
+                                  int destination, int outputStride) {
+        copyPlane(plane.getBuffer(), plane.getRowStride(), plane.getPixelStride(),
+                width, height, output, destination, outputStride);
+    }
+
+    static void copyPlane(ByteBuffer source, int rowStride, int pixelStride, int width, int height,
+                          byte[] output, int destination, int outputStride) {
+        ByteBuffer buffer = source.duplicate();
+        int start = buffer.position();
+        for (int row = 0; row < height; row++) {
+            int rowStart = start + row * rowStride;
+            if (pixelStride == 1 && outputStride == 1) {
+                buffer.position(rowStart);
+                buffer.get(output, destination, width);
+                destination += width;
+            } else {
+                for (int column = 0; column < width; column++) {
+                    output[destination] = buffer.get(rowStart + column * pixelStride);
+                    destination += outputStride;
+                }
+            }
+        }
     }
 
     public static long getCameraTimestampsShiftWrtSensors(CameraCharacteristics cameraCharacteristics) {

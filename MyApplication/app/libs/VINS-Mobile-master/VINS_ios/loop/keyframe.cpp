@@ -49,6 +49,10 @@ void KeyFrame::rejectWithF(vector<cv::Point2f> &measurements_old,
         
         vector<uchar> status;
         cv::findFundamentalMat(measurements, measurements_old, cv::FM_RANSAC, 2.0, 0.99, status);
+        if (status.size() != measurements.size()) {
+            measurements_old_norm.clear();
+            return;
+        }
         reduceVector2(point_clouds, status);
         reduceVector2(measurements, status);
         reduceVector2(measurements_old, status);
@@ -133,7 +137,9 @@ void KeyFrame::buildKeyFrameFeatures(VINS &vins)
         if (!(it_per_id.used_num >= 2 && it_per_id.start_frame < WINDOW_SIZE - 2))
             continue;
         int frame_size = it_per_id.feature_per_frame.size();
-        if(it_per_id.start_frame + frame_size >= WINDOW_SIZE - 1&& frame_size >=3)
+        if(it_per_id.start_frame + frame_size >= WINDOW_SIZE - 1 && frame_size >= 3 &&
+           it_per_id.solve_flag == 1 && it_per_id.estimated_depth >= 0.2 &&
+           it_per_id.estimated_depth <= 20.0)
         {
             //features current measurements
             Vector3d point = it_per_id.feature_per_frame[WINDOW_SIZE - 2 - it_per_id.start_frame].point;
@@ -165,10 +171,14 @@ void KeyFrame::searchByDes(std::vector<cv::Point2f> &measurements_old,
 {
     printf("loop_match before cur %d %d, old %d\n", window_descriptors.size(), measurements.size(), descriptors_old.size());
     std::vector<int> dis_cur_old;
-    std::vector<uchar> status;
+    if (descriptors_old.empty() || descriptors_old.size() != keypoints_old.size() ||
+        window_descriptors.size() != measurements.size() ||
+        point_clouds.size() != measurements.size() || features_id.size() != measurements.size()) {
+        return;
+    }
     for(int i = 0; i < window_descriptors.size(); i++)
     {
-        int bestDist = 256;
+        int bestDist = 257;
         int bestIndex = -1;
         for(int j = 0; j < descriptors_old.size(); j++)
         {
@@ -179,7 +189,7 @@ void KeyFrame::searchByDes(std::vector<cv::Point2f> &measurements_old,
                 bestIndex = j;
             }
         }
-        if(bestDist < 256)
+        if(bestIndex >= 0)
         {
             measurements_old.push_back(keypoints_old[bestIndex].pt);
             dis_cur_old.push_back(bestDist);
@@ -288,12 +298,14 @@ void KeyFrame::updateOriginPose(const Eigen::Vector3d &_T_w_i, const Eigen::Matr
 
 void KeyFrame::getPose(Eigen::Vector3d &_T_w_i, Eigen::Matrix3d &_R_w_i)
 {
+    unique_lock<mutex> lock(mMutexPose);
     _T_w_i = T_w_i;
     _R_w_i = R_w_i;
 }
 
 void KeyFrame::getOriginPose(Eigen::Vector3d &_T_w_i, Eigen::Matrix3d &_R_w_i)
 {
+    unique_lock<mutex> lock(mMutexPose);
     _T_w_i = origin_T_w_i;
     _R_w_i = origin_R_w_i;
 }

@@ -1,3 +1,4 @@
 <resources>
     <string name="app_name">VINS_Mobile_AndroidPort</string>
+    <string name="vins_camera_preview">相机预览</string>
 </resources>

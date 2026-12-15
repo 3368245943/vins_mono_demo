@@ -10,6 +10,7 @@
 #define VINS_hpp
 
 #include <stdio.h>
+#include <mutex>
 #include "feature_manager.hpp"
 #include "utility.hpp"
 #include "projection_facor.hpp"
@@ -83,7 +84,11 @@ public:
     double para_Ex_Pose[NUM_OF_CAM][SIZE_POSE];
     
     //for loop closure
-    RetriveData retrive_pose_data, front_pose;
+    std::mutex loop_data_mutex;
+    RetriveData retrive_pose_data{}, front_pose{};
+    Vector3d pending_drift_translation = Vector3d::Zero();
+    Matrix3d pending_drift_rotation = Matrix3d::Identity();
+    bool has_pending_drift = false;
     bool loop_enable;
     vector<Vector3f> correct_point_cloud;
     Vector3f correct_Ps[WINDOW_SIZE];
@@ -97,7 +102,7 @@ public:
     
     int feature_num;
     
-    IntegrationBase *pre_integrations[10 * (WINDOW_SIZE + 1)];
+    IntegrationBase *pre_integrations[10 * (WINDOW_SIZE + 1)]{};
     bool first_imu;
     Vector3d acc_0, gyr_0;
     vector<double> dt_buf[10 * (WINDOW_SIZE + 1)];
@@ -125,11 +130,11 @@ public:
     //for falure detection
     bool failure_hand;
     bool failure_occur;
-    int low_feature_failure_streak = 0;
-    // Frames elapsed since the last clearState(); guards the rebuild window
-    // during which last_track_num is legitimately near zero. See
-    // failureDetection().
-    int frames_since_reset = 0;
+    int weak_tracking_frames = 0;
+    int motion_jump_frames = 0;
+    int good_tracking_frames = 0;
+    double weak_tracking_since = 0.0;
+    bool scan_tracking_reliable = false;
     Matrix3d last_R, last_R_old;
     Vector3d last_P, last_P_old;
     
@@ -149,10 +154,12 @@ public:
         SUCC
     };
     InitStatus init_status;
-    int parallax_num_view;
+    int parallax_num_view = 0;
     int fail_times;
     int initProgress;
-    double final_cost;
+    double final_cost = 0.0;
+    int solver_residual_count = 0;
+    bool solver_solution_usable = false;
     double visual_cost;
     int visual_factor_num;
     

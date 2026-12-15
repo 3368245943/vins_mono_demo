@@ -78,7 +78,7 @@ Java_com_vell_vins_VinsUtils_nativeRecvGPS(JNIEnv *env, jclass type, jdouble tim
 
 extern "C"
 JNIEXPORT void JNICALL
-Java_com_vell_vins_VinsUtils_nativeInit(JNIEnv *env, jclass type, jstring configPath_) {
+Java_com_vell_vins_VinsUtils_nativeInit(JNIEnv *env, jclass type, jstring configPath_, jboolean pairs) {
     std::lock_guard<std::mutex> lock(lifecycleMutex);
     const char *configPath = env->GetStringUTFChars(configPath_, 0);
     if (!inited) {
@@ -92,6 +92,7 @@ Java_com_vell_vins_VinsUtils_nativeInit(JNIEnv *env, jclass type, jstring config
         viewControllerGlobal->testMethod();
 
         // startup method of ViewController
+        viewControllerGlobal->enablePairs(pairs==JNI_TRUE);
         viewControllerGlobal->viewDidLoad();
         inited = true;
     }
@@ -110,12 +111,31 @@ Java_com_vell_vins_VinsUtils_nativeShutdown(JNIEnv *env, jclass type) {
 }
 
 extern "C"
+JNIEXPORT void JNICALL
+Java_com_vell_vins_VinsUtils_nativeStartCameraPoseRecording(JNIEnv *, jclass) {
+    std::lock_guard<std::mutex> lock(lifecycleMutex);
+    if (inited) viewControllerGlobal->startCameraPoseRecording();
+}
+
+extern "C"
+JNIEXPORT jdoubleArray JNICALL
+Java_com_vell_vins_VinsUtils_nativeFinishCameraPoseRecording(JNIEnv *env, jclass) {
+    std::lock_guard<std::mutex> lock(lifecycleMutex);
+    const auto poses = inited ? viewControllerGlobal->finishCameraPoseRecording()
+                              : std::vector<double>{};
+    const auto count = static_cast<jsize>(poses.size());
+    jdoubleArray result = env->NewDoubleArray(count);
+    if (result && count) env->SetDoubleArrayRegion(result, 0, count, poses.data());
+    return result;
+}
+
+extern "C"
 JNIEXPORT jfloatArray JNICALL
 Java_com_vell_vins_VinsUtils_nativeGetLatestPosition(JNIEnv *env, jclass type) {
     std::lock_guard<std::mutex> lock(lifecycleMutex);
     Vector3f pos = Vector3f::Zero();
     if (inited) {
-        pos = viewControllerGlobal->getLatestPosition();
+        pos = viewControllerGlobal->getLatestScanPosition();
     }
     jfloat posJ[3] = {
             pos(0), pos(1), pos(2)
@@ -133,7 +153,7 @@ Java_com_vell_vins_VinsUtils_nativeGetLatestRotation(JNIEnv *env, jclass type) {
     Matrix3f rot = Matrix3f::Identity();
     if (inited) {
         const Matrix3f correction = Utility::ypr2R(Vector3d(0.0, 90.0, 0.0)).cast<float>();
-        rot = viewControllerGlobal->getLatestRotation() * correction;
+        rot = viewControllerGlobal->getLatestScanRotation() * correction;
     }
     jfloat posJ[9] = {
             rot(0, 0), rot(0, 1), rot(0, 2),
@@ -153,7 +173,7 @@ Java_com_vell_vins_VinsUtils_nativeGetLatestEulerAngles(JNIEnv *env, jclass type
     Matrix3f rot = Matrix3f::Identity();
     if (inited) {
         const Matrix3f correction = Utility::ypr2R(Vector3d(0.0, 90.0, 0.0)).cast<float>();
-        rot = viewControllerGlobal->getLatestRotation() * correction;
+        rot = viewControllerGlobal->getLatestScanRotation() * correction;
     }
     Vector3d angles = Utility::R2ypr(rot.cast<double>());
     jfloat retJ[3] = {
@@ -237,9 +257,17 @@ Java_com_vell_vins_VinsUtils_nativeGetLatestGPS(JNIEnv *env, jclass type) {
 
 extern "C"
 JNIEXPORT jfloatArray JNICALL
-Java_com_vell_vins_VinsUtils_nativeGetScanVertices(JNIEnv *env, jclass type) {
+Java_com_vell_vins_VinsUtils_nativeGetScanVertices(JNIEnv *env, jclass type, jboolean sources, jobjectArray csv) {
     std::lock_guard<std::mutex> lock(lifecycleMutex);
-    const auto points = inited ? viewControllerGlobal->getScanVertices() : std::vector<float>();
+    PairAudit snapshot;
+    const auto points = inited ? viewControllerGlobal->getScanVertices(sources == JNI_TRUE,
+            csv ? &snapshot : nullptr) : std::vector<float>();
+    if (csv && snapshot.enabled) {
+        jstring data=env->NewStringUTF(snapshot.csv().c_str());
+        if (!data) return nullptr;
+        env->SetObjectArrayElement(csv,0,data);
+        env->DeleteLocalRef(data);
+    }
     const auto length = static_cast<jsize>(points.size());
     jfloatArray result = env->NewFloatArray(length);
     if (result != nullptr && length > 0) {

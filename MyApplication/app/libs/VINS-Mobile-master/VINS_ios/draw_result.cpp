@@ -957,7 +957,8 @@ DrawResult::Reprojection(cv::Mat &result, vector<Vector3f> &point_cloud, const M
     float previous_depth = 0.0f;
     for (size_t i = 0; i < pose.size(); ++i) {
         pts = World2VirturCam(pose[i], depth_marker);
-        if (previous_depth > 0.05f && depth_marker > 0.05f) {
+        if (previous_depth > 0.05f && depth_marker > 0.05f &&
+            segment_indexs[i] == segment_indexs[i - 1]) {
             while (trajectory_color.size() <= segment_indexs[i]) {
                 trajectory_color.push_back(newColor());
             }
@@ -1007,8 +1008,7 @@ DrawResult::Reprojection(cv::Mat &result, vector<Vector3f> &point_cloud, const M
         pts = World2VirturCam(point_cloud[i], depth_marker);
         if (depth_marker > 0.05f && checkBorder(pts)) {
             const cv::Vec3b color = point_colors ? (*point_colors)[i] : cv::Vec3b(65, 145, 30);
-            cv::circle(result, pts, 2, cv::Scalar(85, 85, 85), cv::FILLED);
-            cv::circle(result, pts, 1, cv::Scalar(color[0], color[1], color[2]), cv::FILLED);
+            cv::circle(result, pts, 1, cv::Scalar(color[0], color[1], color[2]), cv::FILLED, cv::LINE_AA);
         }
     }
 

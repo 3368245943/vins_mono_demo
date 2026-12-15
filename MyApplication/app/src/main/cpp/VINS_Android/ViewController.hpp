@@ -22,7 +22,9 @@
 
 #import "global_param.hpp"
 #import "VINS.hpp"
+#include "PairAudit.hpp"
 #include <atomic>
+#include <mutex>
 #include <queue>
 #include <set>
 #import "draw_result.hpp"
@@ -85,6 +87,8 @@ struct IMG_MSG {
     NSTimeInterval header;
     map<int, Vector3d> point_clouds;
     map<int, cv::Vec3b> feature_colors;
+    cv::Mat scan_image;
+    bool native_recording_geometry_ok = false;
 };
 
 struct IMG_DATA {
@@ -295,17 +299,63 @@ private:
     std::mutex m_render_feedback;
     // Store scan points in the local VINS frame so the latest loop correction
     // can be applied to the entire cloud at render time.
-    std::set<std::array<int, 3>> scan_voxels;
+    map<std::array<int, 3>, size_t> scan_voxels;
+    std::set<std::array<int, 3>> archived_scan_voxels;
     struct ScanPoint {
         Vector3f position;
         cv::Vec3b color;
+        int epoch;
+        bool supplementary = false;
     };
     vector<ScanPoint> scan_points;
-    map<int, cv::Vec3b> mapped_feature_colors;
-    Matrix3f scan_to_map_rotation = Matrix3f::Identity();
-    Vector3f scan_to_map_translation = Vector3f::Zero();
-    vector<Vector3f> render_path;
-    vector<int> render_path_segments;
+    map<int, size_t> mapped_feature_indices;
+    struct ScanTransform {
+        Matrix3f rotation = Matrix3f::Identity();
+        Vector3f translation = Vector3f::Zero();
+    };
+    struct ScanTrack {
+        cv::Point2f first;
+        cv::Point2f previous;
+        cv::Vec3b color;
+    };
+    vector<ScanTrack> scan_tracks;
+    cv::Mat scan_previous_gray;
+    struct ScanCamera {
+        Matrix3d rotation;
+        Vector3d position;
+    };
+    ScanCamera scan_anchor_camera;
+    ScanCamera scan_previous_camera;
+    double scan_anchor_time = 0.0;
+    double scan_previous_time = 0.0;
+    double last_init_diagnostic_time = 0.0;
+    std::mutex recording_pose_mutex;
+    bool recording_poses = false;
+    vector<double> recorded_poses;
+    double last_recorded_pose_time = 0.0;
+    int last_recorded_pose_epoch = -1;
+    Vector3d last_recorded_camera_position = Vector3d::Zero();
+    Eigen::Quaterniond last_recorded_camera_rotation = Eigen::Quaterniond::Identity();
+    void recordCameraPose(const IMG_MSG &observation);
+    vector<ScanPoint> trackSupplementaryPoints(const IMG_MSG &observation);
+    void seedScanTracks(const cv::Mat &gray, const cv::Mat &color, double timestamp,
+                        const ScanCamera &camera);
+    static Vector3d scanRay(const cv::Point2f &pixel, const ScanCamera &camera);
+    static bool agreesWithScanPixel(const Vector3d &point, const cv::Point2f &pixel,
+                                    const ScanCamera &camera);
+    void insertScanPoint(const ScanPoint &point, const ScanTransform &transform, int feature_id = -1);
+    map<int, ScanTransform> scan_transforms;
+    PairAudit audit;
+    int scan_epoch = 0;
+    bool scan_tracking_paused = false;
+    int scan_pose_disagreement_frames = 0;
+    double scan_pose_disagreement_since = 0.0;
+    struct ScanPathPoint {
+        Vector3f local_position;
+        int epoch;
+        int segment;
+    };
+    vector<ScanPathPoint> render_path;
     std::array<Vector3f, WINDOW_SIZE> render_window_Ps;
     std::array<Matrix3f, WINDOW_SIZE> render_window_Rs;
     bool render_map_ready = false;
@@ -337,7 +387,7 @@ private:
     int keyframe_freq = 0;
 
 // Index the keyframe
-    int global_frame_cnt = 0;
+    std::atomic<int> global_frame_cnt{0};
 
 // Record the checked loop frame
     int loop_check_cnt = 0;
@@ -385,7 +435,12 @@ public:
         return vins.correct_point_cloud;
     }
 
-    vector<float> getScanVertices();
+    void enablePairs(bool enabled) { audit.enabled=enabled; }
+    vector<float> getScanVertices(bool sources, PairAudit *snapshot=nullptr);
+    void startCameraPoseRecording();
+    vector<double> finishCameraPoseRecording();
+    Vector3f getLatestScanPosition();
+    Matrix3f getLatestScanRotation();
 
     Vector3f getLatestPosition() {
         return lateast_P;
@@ -465,6 +520,10 @@ public:
     void processImage(cv::Mat &image, double timeStamp, bool isScreenRotated,
                       bool renderPointCloud = true, cv::Mat *featurePreview = nullptr);
     void drawPointCloudOverlay(cv::Mat &image);
+    enum class ScanPoseCheck { Unavailable, Consistent, Disagrees };
+    ScanPoseCheck checkScanPose(const IMG_MSG &observation, const ScanTransform &local_to_map);
+    bool recoverScanAlignment(KeyFrame &current, KeyFrame &reference,
+                              const vector<cv::Point2f> &reference_pixels);
 
 
 /*

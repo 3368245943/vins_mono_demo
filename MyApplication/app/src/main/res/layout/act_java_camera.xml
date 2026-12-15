@@ -9,30 +9,20 @@
         android:layout_width="match_parent"
         android:layout_height="match_parent"
         android:layout_above="@+id/bottom_hud"
-        android:background="#FFF2F2F2"
+        android:layout_toEndOf="@+id/left_hud"
+        android:layout_toStartOf="@+id/right_hud"
+        android:background="#FF131518"
         android:contentDescription="VINS preview"
         android:scaleType="fitCenter" />
 
-    <ImageView
-        android:id="@+id/camera_inset"
-        android:layout_width="200dp"
-        android:layout_height="150dp"
-        android:layout_alignParentLeft="true"
-        android:layout_alignParentTop="true"
-        android:layout_marginLeft="154dp"
-        android:layout_marginTop="20dp"
-        android:background="#FF111820"
-        android:contentDescription="Live camera inset"
-        android:padding="2dp"
-        android:scaleType="centerCrop" />
-
-    <!-- The app is landscape-only. These panels use the letterbox margins, not the image. -->
+    <!-- The camera and controls stay outside the map's viewport. -->
     <LinearLayout
         android:id="@+id/left_hud"
         android:layout_width="140dp"
         android:layout_height="match_parent"
-        android:layout_alignParentLeft="true"
-        android:background="#E6000000"
+        android:layout_alignParentStart="true"
+        android:layout_above="@id/bottom_hud"
+        android:background="#FF12171C"
         android:orientation="vertical"
         android:paddingLeft="14dp"
         android:paddingTop="14dp"
@@ -56,14 +46,23 @@
             android:textColor="#8DE1B5"
             android:textSize="12sp" />
 
+        <ImageView
+            android:id="@+id/camera_inset"
+            android:layout_width="match_parent"
+            android:layout_height="86dp"
+            android:layout_marginTop="12dp"
+            android:background="#FF080C0F"
+            android:contentDescription="@string/vins_camera_preview"
+            android:padding="1dp"
+            android:scaleType="fitCenter" />
     </LinearLayout>
 
     <LinearLayout
         android:id="@+id/right_hud"
         android:layout_width="58dp"
         android:layout_height="wrap_content"
-        android:layout_alignParentRight="true"
-        android:background="#E6000000"
+        android:layout_alignParentEnd="true"
+        android:background="#FF12171C"
         android:gravity="center_horizontal"
         android:orientation="vertical"
         android:paddingTop="12dp"

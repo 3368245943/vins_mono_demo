@@ -12,7 +12,6 @@ import android.util.Log;
 
 import org.opencv.core.Mat;
 import org.opencv.imgcodecs.Imgcodecs;
-import org.opencv.imgproc.Imgproc;
 
 import java.io.BufferedInputStream;
 import java.io.BufferedOutputStream;
@@ -38,7 +37,7 @@ public class SlamRecorder {
     private FileWriter imuTxtWriter;
     private FileWriter gpsTxtWriter;
     private HandlerThread threadHandler;
-    private Handler recordHandler;
+    private volatile Handler recordHandler;
 
     public void setRecordRootDir(File recordRootDir) {
         this.recordRootDir = recordRootDir;
@@ -52,7 +51,7 @@ public class SlamRecorder {
         exportContext = context;
     }
 
-    public void startRecord() {
+    public synchronized void startRecord() {
         if (isRecording || recordHandler != null) {
             return;
         }
@@ -76,6 +75,7 @@ public class SlamRecorder {
         threadHandler = new HandlerThread("VINSRecordThread");
         threadHandler.start();
         recordHandler = new Handler(threadHandler.getLooper());
+        VinsUtils.startCameraPoseRecording();
         isRecording = true;
     }
 
@@ -83,15 +83,17 @@ public class SlamRecorder {
         return isRecording;
     }
 
-    public void stopRecord() {
+    public synchronized void stopRecord() {
         if (!isRecording) {
             return;
         }
         isRecording = false;
         final File completedRecordDir = recordDir;
         final HandlerThread completedThread = threadHandler;
+        final double[] poses = VinsUtils.finishCameraPoseRecording();
         recordHandler.post(() -> {
             closeWriters();
+            writeCameraPoses(completedRecordDir, poses);
             exportRecording(completedRecordDir);
             completedThread.quitSafely();
             recordDir = null;
@@ -99,6 +101,34 @@ public class SlamRecorder {
             threadHandler = null;
             recordHandler = null;
         });
+    }
+
+    static String frameFileName(double timeSec) {
+        return String.format(Locale.US, "%.6f.jpg", timeSec);
+    }
+
+    static void writeCameraPoses(File completedDir, double[] poses) {
+        final int stride = 18;
+        File path = new File(completedDir, "camera_poses.csv");
+        try (java.io.BufferedWriter writer = new java.io.BufferedWriter(new FileWriter(path))) {
+            writer.write("image,timestamp_s,epoch,tx_m,ty_m,tz_m,qx,qy,qz,qw,fx,fy,cx,cy,width,height,"
+                    + "tracked_features,visual_factors,solver_cost\n");
+            File images = new File(completedDir, "image");
+            for (int i = 0; poses != null && i + stride <= poses.length; i += stride) {
+                String image = frameFileName(poses[i]);
+                if (!new File(images, image).isFile()) continue;
+                writer.write("image/" + image);
+                writer.write(String.format(Locale.US, ",%.6f,%d", poses[i], (int) poses[i + 1]));
+                for (int col = 2; col < stride; col++) {
+                    writer.write(",");
+                    writer.write(Double.toString(poses[i + col]));
+                }
+                writer.newLine();
+            }
+        } catch (IOException e) {
+            if (path.exists() && !path.delete()) Log.w(TAG, "Could not remove partial camera_poses.csv");
+            Log.e(TAG, "Unable to write camera poses", e);
+        }
     }
 
     private void closeWriters() {
@@ -205,14 +235,13 @@ public class SlamRecorder {
         }
     }
 
-    public void recvImage(final double timeSec, final Mat originMat) {
+    public synchronized void recvImage(final double timeSec, final Mat originMat) {
         if (isRecording) {
-            final Mat bgrMat = new Mat();
-            Imgproc.cvtColor(originMat, bgrMat, Imgproc.COLOR_RGB2BGR);
+            final Mat bgrMat = originMat.clone();
             recordHandler.post(new Runnable() {
                 @Override
                 public void run() {
-                    String fileName = String.format(Locale.CHINA, "%.6f.jpg", timeSec);
+                    String fileName = frameFileName(timeSec);
                     File imageFile = new File(imageSaveDir, fileName);
 
                     try {

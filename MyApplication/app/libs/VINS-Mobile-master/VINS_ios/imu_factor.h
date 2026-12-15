@@ -21,7 +21,7 @@ class IMUFactor : public ceres::SizedCostFunction<15, 7, 9, 7, 9>
 {
 public:
     IMUFactor() = delete;
-    IMUFactor(IntegrationBase* _pre_integration):pre_integration(_pre_integration)
+    IMUFactor(const IntegrationBase* _pre_integration):pre_integration(_pre_integration)
     {
     }
     virtual bool Evaluate(double const *const *parameters, double *residuals, double **jacobians) const
@@ -56,24 +56,6 @@ public:
         //delta_p = Qi.inverse() * (0.5 * g * sum_dt * sum_dt + Pj - Pi);
         //delta_v = Qi.inverse() * (g * sum_dt + Vj - Vi);
         //delta_q = Qi.inverse() * Qj;
-        
-        // Re-propagate the pre-integration whenever the optimised biases drift
-        // away from the point it was linearised at.
-        //
-        // Upstream VINS-Mono also ships this block behind `#if 0` and relies on
-        // the first-order bias correction in `evaluate()` instead, which is
-        // cheaper. That approximation is only valid for small bias changes; on
-        // this device the accelerometer bias converges to |ba| = 1.24 while the
-        // sensor's real offset measures 0.15, i.e. the linearisation is being
-        // evaluated far outside its region of validity. Enabling the exact
-        // re-propagation pulls the estimate back to |ba| = 0.22 with the correct
-        // dominant axis (y, matching the measured offset) instead of the wrong
-        // z axis. Keep this enabled unless a reproducible regression appears.
-        if ((Bai - pre_integration->linearized_ba).norm() > 0.10 ||
-            (Bgi - pre_integration->linearized_bg).norm() > 0.01)
-        {
-            pre_integration->repropagate(Bai, Bgi);
-        }
         
         Eigen::Map<Eigen::Matrix<double, 15, 1>> residual(residuals);
         residual = pre_integration->evaluate(Pi, Qi, Vi, Bai, Bgi,
@@ -198,7 +180,7 @@ public:
     //void checkCorrection();
     //void checkTransition();
     //void checkJacobian(double **parameters);
-    IntegrationBase* pre_integration;
+    const IntegrationBase* const pre_integration;
     
 };
 

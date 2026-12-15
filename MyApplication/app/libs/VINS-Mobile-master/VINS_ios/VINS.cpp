@@ -8,6 +8,8 @@
 
 #include "VINS.hpp"
 
+#include <algorithm>
+
 //TODO: Remove debugging help: (also checkpoints in code)
 #include <android/log.h>
 
@@ -52,17 +54,11 @@ void VINS::clearState() {
         Bgs[i].setZero();
         IMU_linear[i].setZero();
         IMU_angular[i].setIdentity();
-        pre_integrations[i] = nullptr;
         dt_buf[i].clear();
         linear_acceleration_buf[i].clear();
         angular_velocity_buf[i].clear();
 
-        // Why??? it's set to null 4 lines ago ... without destructing the object...
-        // TODO: leak?
-        if (pre_integrations[i] != nullptr) {
-            printf("checkpoint call delete on an IntegrationBase object");
-            delete pre_integrations[i];
-        }
+        delete pre_integrations[i];
         pre_integrations[i] = nullptr;
     }
     printf("checkpoint 1");
@@ -74,11 +70,21 @@ void VINS::clearState() {
 
     frame_count = 0;
     first_imu = false;
-    low_feature_failure_streak = 0;
-    frames_since_reset = 0;
+    weak_tracking_frames = 0;
+    motion_jump_frames = 0;
+    good_tracking_frames = 0;
+    weak_tracking_since = 0.0;
+    scan_tracking_reliable = false;
+    loop_enable = false;
+    front_pose = RetriveData{};
     solver_flag = INITIAL;
     initial_timestamp = 0;
+    init_status = FAIL_IMU;
+    parallax_num_view = 0;
     printf("checkpoint 3");
+    for (auto &entry : all_image_frame) {
+        delete entry.second.pre_integration;
+    }
     all_image_frame.clear();
     initProgress = 0;
 
@@ -160,9 +166,34 @@ void VINS::new2old() {
                                                      para_Pose[0][4],
                                                      para_Pose[0][5]).toRotationMatrix());
 
-    double y_diff = origin_R0.x() - origin_R00.x();
+    const Matrix3d A = Rs[0] * Eigen::Map<const Quaterniond>(para_Pose[0]+3).normalized().toRotationMatrix().transpose();
+    double y_diff = solver_flag == INITIAL ? origin_R0.x() - origin_R00.x()
+        : atan2(A(1,0)-A(0,1), A(0,0)+A(1,1))*180.0/M_PI;
     //TODO
     Matrix3d rot_diff = Utility::ypr2R(Vector3d(y_diff, 0, 0));
+    // Express the stored prior in exactly the same world frame as new2old.
+    // World translation and velocity increments rotate. Body tangent and
+    // sensor biases are unchanged under a common left rotation.
+    if (last_marginalization_info) {
+        auto &prior=*last_marginalization_info;
+        const Vector3d origin=Eigen::Map<const Vector3d>(para_Pose[0]);
+        for (size_t k=0;k<prior.keep_block_data.size();++k) {
+            auto addr=last_marginalization_parameter_blocks[k];
+            if (addr==para_Ex_Pose[0]) continue;
+            const int width=prior.keep_block_size[k];
+            if (width!=7 && width!=9) continue;
+            auto data=prior.keep_block_data[k];
+            Eigen::Map<Vector3d> v(data);
+            if (width==7) {
+                v=(rot_diff*(v-origin)+origin_P0).eval();
+                Eigen::Map<Quaterniond> q(data+3);
+                q=(Quaterniond(rot_diff)*q).normalized();
+            } else v=(rot_diff*v).eval();
+            auto J=prior.linearized_jacobians.middleCols(prior.keep_block_idx[k]-prior.m,3);
+            J=(J*rot_diff.transpose()).eval();
+        }
+    }
+
 
     for (int i = 0; i <= WINDOW_SIZE; i++) {
 
@@ -227,60 +258,54 @@ void VINS::new2old() {
 }
 
 bool VINS::failureDetection() {
-    bool is_failure = false;
+    const auto &position = Ps[WINDOW_SIZE];
+    const auto &rotation = Rs[WINDOW_SIZE];
+    const auto &velocity = Vs[WINDOW_SIZE];
+    const auto &gyro_bias = Bgs[WINDOW_SIZE];
+    const bool finite = position.allFinite() && rotation.allFinite() &&
+                        velocity.allFinite() && gyro_bias.allFinite() &&
+                        Bas[WINDOW_SIZE].allFinite() && std::isfinite(final_cost) &&
+                        final_cost >= 0.0;
+    const bool manual = failure_hand;
+    failure_hand = false;
+    if (manual || !finite) {
+        scan_tracking_reliable = false;
+        printf("VINS reset: %s\n", manual ? "manual request" : "invalid solver state");
+        return true;
+    }
 
-    // Rebuilding grace period. clearState() empties f_manager.feature, and
-    // addFeatureCheckParallax() needs a few frames of repeated feature ids
-    // before last_track_num climbs back — measured at 3 to 11 frames on device.
-    // The low-feature rule below trips after only 3 consecutive frames, so a
-    // reset would re-trip during its own recovery window and loop forever.
-    // That is the observed failure mode: the device never converged unless the
-    // user happened to turn toward a richer texture. Skip the feature-count
-    // rule until the window has had a chance to rebuild.
-    if (frames_since_reset < 12) {
-        frames_since_reset++;
-        low_feature_failure_streak = 0;
-    } else if (f_manager.last_track_num < 4) {
-        low_feature_failure_streak++;
-        printf("low feature warning %d streak %d\n", f_manager.last_track_num,
-               low_feature_failure_streak);
-        if (low_feature_failure_streak >= 3) {
-            printf("failure little feature %d\n", f_manager.last_track_num);
-            is_failure = true;
+    const double header = Headers[WINDOW_SIZE];
+    const double dt = std::max(0.001, header - Headers[WINDOW_SIZE - 1]);
+    const double step = (position - last_P).norm();
+    const double angle = Quaterniond(last_R).angularDistance(Quaterniond(rotation));
+    const bool motion_jump = step > std::max(1.5, 10.0 * dt) ||
+                             angle > std::max(1.05, 12.0 * dt) || gyro_bias.norm() > 1.0;
+    const double accel_bias = Bas[WINDOW_SIZE].norm();
+    const bool bias_unreliable = accel_bias > 1.2 ||
+                                 (accel_bias > 0.8 && velocity.norm() > 0.5 && visual_factor_num < 40);
+    const bool weak_visual = f_manager.last_track_num < 6 || visual_factor_num < 12;
+    const bool unreliable = weak_visual || bias_unreliable;
+    motion_jump_frames = motion_jump ? motion_jump_frames + 1 : 0;
+    if (unreliable) {
+        if (weak_tracking_frames++ == 0) {
+            if (bias_unreliable) {
+                printf("VINS map paused: accelerometer bias %.3f m/s^2\n", accel_bias);
+            }
+            weak_tracking_since = header;
         }
-    } else
-        low_feature_failure_streak = 0;
-    if (Bgs[WINDOW_SIZE].norm() > 1) {
-        printf("failure  big IMU gyr bias estimation %f\n", Bgs[WINDOW_SIZE].norm());
-        is_failure = true;
+    } else {
+        weak_tracking_frames = 0;
     }
-    Vector3d tmp_P = Ps[WINDOW_SIZE];
-    Vector3d trans = (tmp_P - last_P);
-    if (trans.norm() > 1) {
-        printf("failure big translation: %lf %lf %lf\n", trans.x(), trans.y(), trans.z());
-        is_failure = true;
+    good_tracking_frames = unreliable || motion_jump ? 0 : std::min(3, good_tracking_frames + 1);
+    scan_tracking_reliable = good_tracking_frames >= 3;
+    const bool visual_timeout = weak_tracking_frames >= 12 && header - weak_tracking_since >= 2.0;
+    if (visual_timeout || motion_jump_frames >= 3) {
+        printf("VINS reset: %s (tracks=%d step=%.3f angle=%.3f)\n",
+               visual_timeout ? "sustained low pose confidence" : "repeated pose discontinuity",
+               f_manager.last_track_num, step, angle);
+        return true;
     }
-    if (abs(tmp_P.z() - last_P.z()) > 0.5) {
-        printf("failure  big z translation\n");
-        is_failure = true;
-    }
-    Matrix3d tmp_R = Rs[WINDOW_SIZE];
-    Matrix3d delta_R = tmp_R.transpose() * last_R;
-    Quaterniond delta_Q(delta_R);
-    double delta_angle;
-    delta_angle = acos(delta_Q.w()) * 2.0 / 3.14 * 180.0;
-    if (delta_angle > 40) {
-        printf("failure  big delta_angle \n");
-        is_failure = true;
-    }
-
-    if (failure_hand) {
-        failure_hand = false;
-        is_failure = true;
-        printf("failure by hand!\n");
-    }
-
-    return is_failure;
+    return false;
 }
 
 /*
@@ -388,12 +413,27 @@ VINS::processIMU(double dt, const Vector3d &linear_acceleration, const Vector3d 
 }
 
 void VINS::processImage(map<int, Vector3d> &image_msg, double header, int buf_num) {
+    {
+        std::lock_guard<std::mutex> lock(loop_data_mutex);
+        if (has_pending_drift) {
+            t_drift = pending_drift_translation;
+            r_drift = pending_drift_rotation;
+            has_pending_drift = false;
+        }
+    }
     int track_num;
     printf("adding feature points %lu\n", image_msg.size());
     if (f_manager.addFeatureCheckParallax(frame_count, image_msg, track_num))
         marginalization_flag = MARGIN_OLD;
     else
         marginalization_flag = MARGIN_SECOND_NEW;
+
+    // Preserve a recent visual anchor after initialization. Repeatedly
+    // dropping slot 9 otherwise leaves slot 8 fixed for arbitrarily long.
+    if (solver_flag == NON_LINEAR && frame_count == WINDOW_SIZE &&
+        marginalization_flag == MARGIN_SECOND_NEW &&
+        Headers[WINDOW_SIZE - 1] - Headers[WINDOW_SIZE - 2] >= 0.50)
+        marginalization_flag = MARGIN_OLD;
 
     //    printf("marginalization_flag %d\n", int(marginalization_flag));
     //    printf("this frame is-------------------------------%s\n", marginalization_flag ? "reject" : "accept");
@@ -413,7 +453,13 @@ void VINS::processImage(map<int, Vector3d> &image_msg, double header, int buf_nu
 
         if (frame_count == WINDOW_SIZE) {
             if (track_num < 20) {
-                clearState();
+                // A weak frame should age out through the sliding window.
+                // Keep prior observations so a single blurred frame cannot
+                // restart the entire visual/IMU initialization.
+                init_status = FAIL_PARALLAX;
+                parallax_num_view = 0;
+                marginalization_flag = MARGIN_OLD;
+                slideWindow();
                 return;
             }
             bool result = false;
@@ -423,9 +469,12 @@ void VINS::processImage(map<int, Vector3d> &image_msg, double header, int buf_nu
             }
             if (result) {
                 solve_ceres(buf_num);
-                if (final_cost > 200)
-                {
-                    printf("final cost %lf faild!\n", final_cost);
+                const double cost_limit = std::max(200.0, 0.18 * solver_residual_count);
+                if (!solver_solution_usable || !std::isfinite(final_cost) || final_cost < 0.0 ||
+                    final_cost > cost_limit || !Bas[WINDOW_SIZE].allFinite() ||
+                    Bas[WINDOW_SIZE].norm() > 1.2) {
+                    printf("initial solution rejected: cost=%f limit=%f accel_bias=%f\n",
+                           final_cost, cost_limit, Bas[WINDOW_SIZE].norm());
                     delete last_marginalization_info;
                     last_marginalization_info = nullptr;
                     solver_flag = INITIAL;
@@ -441,6 +490,7 @@ void VINS::processImage(map<int, Vector3d> &image_msg, double header, int buf_nu
                     fail_times = 0;
                     printf("Initialization finish---------------------------------------------------!\n");
                     solver_flag = NON_LINEAR;
+                    scan_tracking_reliable = false;
                     slideWindow();
                     f_manager.removeFailures();
                     update_loop_correction();
@@ -521,7 +571,13 @@ void VINS::solve_ceres(int buf_num) {
     //IMU factor
     for (int i = 0; i < WINDOW_SIZE; i++) {
         int j = i + 1;
-        IMUFactor *imu_factor = new IMUFactor(pre_integrations[j]);
+        auto* integration = pre_integrations[j];
+        // Fix the linearization and whitening for all trial steps and the ensuing prior.
+        if ((Bas[i] - integration->linearized_ba).norm() > 0.10 ||
+            (Bgs[i] - integration->linearized_bg).norm() > 0.01) {
+            integration->repropagate(Bas[i], Bgs[i]);
+        }
+        IMUFactor *imu_factor = new IMUFactor(integration);
         problem.AddResidualBlock(imu_factor, NULL, para_Pose[i], para_SpeedBias[i], para_Pose[j],
                                  para_SpeedBias[j]);
     }
@@ -555,12 +611,9 @@ void VINS::solve_ceres(int buf_num) {
 
             f_m_cnt++;
 
-            double **para = new double *[4];
-            para[0] = para_Pose[imu_i];
-            para[1] = para_Pose[imu_j];
-            para[2] = para_Ex_Pose[0];
-            para[3] = para_Feature[feature_index];
-            double *res = new double[2];
+            const double *para[] = {para_Pose[imu_i], para_Pose[imu_j],
+                                    para_Ex_Pose[0], para_Feature[feature_index]};
+            double res[2];
             f->Evaluate(para, res, NULL);
             f_sum += sqrt(res[0] * res[0] + res[1] * res[1]);
 
@@ -575,9 +628,12 @@ void VINS::solve_ceres(int buf_num) {
     if (LOOP_CLOSURE) {
         //loop close factor
         //front_pose.measurements.clear();
-        if (front_pose.header != retrive_pose_data.header) {
-            front_pose = retrive_pose_data;  //need lock
-            printf("use loop\n");
+        {
+            std::lock_guard<std::mutex> lock(loop_data_mutex);
+            if (front_pose.header != retrive_pose_data.header &&
+                retrive_pose_data.header >= Headers[0] && solver_flag == NON_LINEAR) {
+                front_pose = retrive_pose_data;
+            }
         }
         if (!front_pose.measurements.empty()) {
             //the retrive pose is in the current window
@@ -605,12 +661,15 @@ void VINS::solve_ceres(int buf_num) {
                             //feature has been obeserved in ith frame
                             int end = (int) (start + it_per_id.feature_per_frame.size() - i - 1);
                             if (start <= i && end >= 0) {
-                                while (front_pose.features_ids[retrive_feature_index] <
+                                while (retrive_feature_index < front_pose.features_ids.size() &&
+                                       front_pose.features_ids[retrive_feature_index] <
                                        it_per_id.feature_id) {
                                     retrive_feature_index++;
                                 }
 
-                                if (front_pose.features_ids[retrive_feature_index] ==
+                                if (retrive_feature_index < front_pose.features_ids.size() &&
+                                    retrive_feature_index < front_pose.measurements.size() &&
+                                    front_pose.features_ids[retrive_feature_index] ==
                                     it_per_id.feature_id) {
                                     Vector3d pts_j = Vector3d(
                                             front_pose.measurements[retrive_feature_index].x,
@@ -669,6 +728,8 @@ void VINS::solve_ceres(int buf_num) {
     printf("solve\n");
     ceres::Solve(options, &problem, &summary);
     final_cost = summary.final_cost;
+    solver_residual_count = summary.num_residuals;
+    solver_solution_usable = summary.IsSolutionUsable();
     printf("ceres %s: initial_cost=%f final_cost=%f iterations=%d termination=%d",
            is_initial_optimization ? "initialization" : "tracking",
            summary.initial_cost, summary.final_cost,
@@ -677,7 +738,7 @@ void VINS::solve_ceres(int buf_num) {
     //cout << summary.FullReport() << endl;
     TE(ceres);
 
-    if (LOOP_CLOSURE) {
+    if (LOOP_CLOSURE && loop_enable) {
         for (int i = 0; i < WINDOW_SIZE; i++) {
             if (front_pose.header == Headers[i]) {
                 Matrix3d Rs_i = Quaterniond(para_Pose[i][6], para_Pose[i][3], para_Pose[i][4],
@@ -858,8 +919,8 @@ bool VINS::solveInitial() {
     printf("PS %lf %lf %lf\n", Ps[0].x(), Ps[0].y(), Ps[0].z());
 
     // global sfm
-    Quaterniond *Q = new Quaterniond[frame_count + 1];
-    Vector3d *T = new Vector3d[frame_count + 1];
+    vector<Quaterniond> Q(frame_count + 1);
+    vector<Vector3d> T(frame_count + 1);
     map<int, Vector3d> sfm_tracked_points;
     vector<SFMFeature> sfm_f;
     {
@@ -888,7 +949,7 @@ bool VINS::solveInitial() {
         initProgress = 30;
 
         GlobalSFM sfm;
-        if (!sfm.construct(frame_count + 1, Q, T, l,
+        if (!sfm.construct(frame_count + 1, Q.data(), T.data(), l,
                            relative_R, relative_T,
                            sfm_f, sfm_tracked_points)) {
             printf("global SFM failed!");
@@ -948,6 +1009,8 @@ bool VINS::solveInitial() {
 
         if (pts_3_vector.size() < 6) {
             printf("init Not enough points for solve pnp !\n");
+            init_status = FAIL_PNP;
+            fail_times++;
             return false;
         }
         if (!cv::solvePnP(pts_3_vector, pts_2_vector, K, D, rvec, t, 1)) {
@@ -968,9 +1031,6 @@ bool VINS::solveInitial() {
         frame_it->second.R = R_pnp * ric.transpose();
         frame_it->second.T = T_pnp;
     }
-    delete[] Q;
-    delete[] T;
-
     //update init progress
     initProgress = 75;
 
@@ -1063,38 +1123,59 @@ bool VINS::visualInitialAlign() {
 }
 
 bool VINS::relativePose(int camera_id, Matrix3d &relative_R, Vector3d &relative_T, int &l) {
-    for (int i = 0; i < WINDOW_SIZE; i++) {
-        vector<pair<Vector3d, Vector3d>> corres;
-        corres = f_manager.getCorresponding(i, WINDOW_SIZE);
-        if (corres.size() > 20) {
-            double sum_parallax = 0;
-            double average_parallax;
-            for (int j = 0; j < int(corres.size()); j++) {
-                Vector2d pts_0(corres[j].first(0), corres[j].first(1));
-                Vector2d pts_1(corres[j].second(0), corres[j].second(1));
-                double parallax = (pts_0 - pts_1).norm();
-                sum_parallax = sum_parallax + parallax;
-
+    struct Candidate {
+        int frame;
+        double parallax;
+        vector<pair<Vector3d, Vector3d>> correspondences;
+    };
+    vector<Candidate> candidates;
+    double best_parallax = 0.0;
+    for (int i = 0; i < WINDOW_SIZE; ++i) {
+        auto correspondences = f_manager.getCorresponding(i, WINDOW_SIZE);
+        if (correspondences.size() <= 20) {
+            continue;
+        }
+        const Matrix3d camera_rotation = ric.transpose() * Rs[WINDOW_SIZE].transpose() * Rs[i] * ric;
+        vector<double> pixel_shifts;
+        pixel_shifts.reserve(correspondences.size());
+        for (const auto &pair : correspondences) {
+            const Vector3d rotated = camera_rotation * pair.first;
+            if (rotated.z() <= 0.2 || pair.second.z() <= 0.2) {
+                continue;
             }
-            average_parallax = 1.0 * sum_parallax / int(corres.size());
-            parallax_num_view = average_parallax * 520;
-            if (average_parallax * 520 < 30) {
-                init_status = FAIL_PARALLAX;
-                fail_times++;
-                return false;
-            }
-            if (m_estimator.solveRelativeRT(corres, relative_R, relative_T)) {
-                l = i;
-                printf("average_parallax %f choose l %d and newest frame to triangulate the whole structure\n",
-                       average_parallax * 520, l);
-                return true;
-            } else {
-                init_status = FAIL_RELATIVE;
-                fail_times++;
-                return false;
+            const double dx = FOCUS_LENGTH_X * (rotated.x() / rotated.z() -
+                                               pair.second.x() / pair.second.z());
+            const double dy = FOCUS_LENGTH_Y * (rotated.y() / rotated.z() -
+                                               pair.second.y() / pair.second.z());
+            const double shift = std::hypot(dx, dy);
+            if (std::isfinite(shift)) {
+                pixel_shifts.push_back(shift);
             }
         }
+        if (pixel_shifts.size() <= 20) {
+            continue;
+        }
+        const auto median = pixel_shifts.begin() + pixel_shifts.size() / 2;
+        std::nth_element(pixel_shifts.begin(), median, pixel_shifts.end());
+        best_parallax = std::max(best_parallax, *median);
+        if (*median >= 15.0) {
+            candidates.push_back({i, *median, std::move(correspondences)});
+        }
     }
+    parallax_num_view = static_cast<int>(best_parallax);
+    std::sort(candidates.begin(), candidates.end(), [](const Candidate &a, const Candidate &b) {
+        return a.parallax > b.parallax;
+    });
+    for (const auto &candidate : candidates) {
+        if (m_estimator.solveRelativeRT(candidate.correspondences, relative_R, relative_T)) {
+            l = candidate.frame;
+            printf("initial translation parallax %.1f px, frame pair %d/%d\n",
+                   candidate.parallax, l, WINDOW_SIZE);
+            return true;
+        }
+    }
+    init_status = candidates.empty() ? FAIL_PARALLAX : FAIL_RELATIVE;
+    ++fail_times;
     return false;
 }
 
@@ -1116,6 +1197,11 @@ void VINS::slideWindow() {
                 Headers[i] = Headers[i + 1];
                 Ps[i].swap(Ps[i + 1]);
                 Vs[i].swap(Vs[i + 1]);
+                // Keep biases attached to the same state as velocity and time.
+                if (solver_flag == NON_LINEAR) {
+                    Bas[i].swap(Bas[i + 1]);
+                    Bgs[i].swap(Bgs[i + 1]);
+                }
             }
             Headers[WINDOW_SIZE] = Headers[WINDOW_SIZE - 1];
             Ps[WINDOW_SIZE] = Ps[WINDOW_SIZE - 1];
@@ -1136,10 +1222,15 @@ void VINS::slideWindow() {
 
             if (solver_flag == INITIAL) {
                 double t_0 = Headers[0];
-                map<double, ImageFrame>::iterator it_0;
-                it_0 = all_image_frame.find(t_0);
-                delete it_0->second.pre_integration;
-                all_image_frame.erase(all_image_frame.begin(), it_0);
+                auto oldest = all_image_frame.find(t_0);
+                if (oldest != all_image_frame.end()) {
+                    for (auto it = all_image_frame.begin(); it != oldest; ++it) {
+                        delete it->second.pre_integration;
+                    }
+                    delete oldest->second.pre_integration;
+                    oldest->second.pre_integration = nullptr;
+                    all_image_frame.erase(all_image_frame.begin(), oldest);
+                }
             }
             slideWindowOld();
         }

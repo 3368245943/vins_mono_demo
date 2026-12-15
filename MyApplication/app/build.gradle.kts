@@ -8,6 +8,7 @@ val buildNative = providers.gradleProperty("buildNative")
     .get()
 
 android {
+    buildFeatures { buildConfig = true }
     namespace = "com.example.myapplication"
     compileSdk = 37
     ndkVersion = "21.4.7075529"
@@ -16,12 +17,19 @@ android {
         applicationId = "com.example.myapplication"
         minSdk = 21
         targetSdk = 37
+        buildConfigField("boolean", "SCAN_SOURCES",
+            providers.gradleProperty("scanSources").orNull.equals("true").toString())
+        buildConfigField("boolean", "SCAN_PAIRS",
+            providers.gradleProperty("scanPairs").orNull.equals("true").toString())
         versionCode = 1
         versionName = "1.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
         if (buildNative) {
+            if (providers.gradleProperty("recStationary").orNull == "true") {
+                externalNativeBuild { cmake { arguments += "-DVINS_REC_STATIONARY_DIAGNOSTIC=ON" } }
+            }
             ndk {
                 abiFilters += listOf("arm64-v8a")
             }

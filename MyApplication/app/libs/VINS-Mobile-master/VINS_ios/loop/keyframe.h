@@ -108,6 +108,7 @@ public:
     std::vector<cv::KeyPoint> keypoints;
     
     int global_index;
+    int scan_epoch = 0;
     cv::Mat image;
     Matrix3d qic;
     Vector3d tic;

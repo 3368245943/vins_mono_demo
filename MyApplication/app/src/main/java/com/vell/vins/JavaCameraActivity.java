@@ -45,6 +45,7 @@ import com.example.myapplication.R;
 
 import org.opencv.android.Utils;
 import org.opencv.core.Mat;
+import org.opencv.imgproc.Imgproc;
 
 import java.io.BufferedWriter;
 import java.io.File;
@@ -102,7 +103,14 @@ public class JavaCameraActivity extends Activity {
                 return;
             }
 //            Log.i(TAG,"get new image, height: " + image.getHeight() + " width: " + image.getWidth());
-            Mat originMat = ImageUtils.getMatFromImage(image);
+            final Mat originMat;
+            try {
+                originMat = ImageUtils.getMatFromImage(image);
+            } catch (RuntimeException e) {
+                Log.e(TAG, "Unable to decode Camera2 frame", e);
+                image.close();
+                return;
+            }
 
             final long now = SystemClock.elapsedRealtimeNanos();
             final boolean updatePreview = now - lastPreviewTimeNanos >= PREVIEW_INTERVAL_NANOS;
@@ -122,10 +130,12 @@ public class JavaCameraActivity extends Activity {
                 lastPreviewTimeNanos = now;
             }
             final Bitmap originBitmap = Bitmap.createBitmap(image.getWidth(), image.getHeight(), Bitmap.Config.RGB_565);
+            Imgproc.cvtColor(originMat, originMat, Imgproc.COLOR_BGR2RGB);
             Utils.matToBitmap(originMat, originBitmap);
             final Bitmap cameraBitmap;
             if (cameraMat != null) {
                 cameraBitmap = Bitmap.createBitmap(image.getWidth(), image.getHeight(), Bitmap.Config.RGB_565);
+                Imgproc.cvtColor(cameraMat, cameraMat, Imgproc.COLOR_BGR2RGB);
                 Utils.matToBitmap(cameraMat, cameraBitmap);
                 cameraMat.release();
             } else {
@@ -213,11 +223,9 @@ public class JavaCameraActivity extends Activity {
             }
         });
         findViewById(R.id.record).setOnClickListener(new View.OnClickListener() {
-            boolean isRecording = false;
-
             @Override
             public void onClick(View v) {
-                if (isRecording) {
+                if (vins.slamRecorder.isRecording()) {
                     vins.slamRecorder.stopRecord();
                     Toast.makeText(JavaCameraActivity.this,
                             "正在保存到 下载/VINS", Toast.LENGTH_LONG).show();
@@ -227,8 +235,7 @@ public class JavaCameraActivity extends Activity {
                             "录制开始，完成后保存到 下载/VINS",
                             Toast.LENGTH_LONG).show();
                 }
-                isRecording = vins.slamRecorder.isRecording();
-                ((TextView) v).setText(isRecording ? "停止" : "录像");
+                ((TextView) v).setText(vins.slamRecorder.isRecording() ? "停止" : "录像");
             }
         });
         findViewById(R.id.export_scan).setOnClickListener(this::exportScan);
@@ -305,14 +312,20 @@ public class JavaCameraActivity extends Activity {
             Toast.makeText(this, "点云导出需要 Android 10 或更高版本", Toast.LENGTH_SHORT).show();
             return;
         }
-        float[] points = VinsUtils.getScanVertices();
+        String[] csv = com.example.myapplication.BuildConfig.SCAN_PAIRS ? new String[1] : null;
+        float[] points = VinsUtils.getScanVertices(csv);
         if (points.length == 0) {
             Toast.makeText(this, "还没有可导出的点云", Toast.LENGTH_SHORT).show();
             return;
         }
         button.setEnabled(false);
         new Thread(() -> {
-            String message = saveScanToDownloads(points)
+            long stamp = System.currentTimeMillis();
+            boolean saved = saveScanToDownloads(points, stamp, null);
+            if (saved && csv != null && (csv[0] == null || !saveScanToDownloads(null, stamp, csv[0]))) {
+                Log.w(TAG, "Pair audit export failed, original PLY retained");
+            }
+            String message = saved
                     ? "点云已保存到 下载/VINS" : "点云导出失败";
             runOnUiThread(() -> {
                 button.setEnabled(true);
@@ -322,10 +335,10 @@ public class JavaCameraActivity extends Activity {
     }
 
     @androidx.annotation.RequiresApi(Build.VERSION_CODES.Q)
-    private boolean saveScanToDownloads(float[] points) {
+    private boolean saveScanToDownloads(float[] points, long stamp, String csv) {
         ContentValues values = new ContentValues();
-        values.put(MediaStore.MediaColumns.DISPLAY_NAME, "VINS_scan_" + System.currentTimeMillis() + ".ply");
-        values.put(MediaStore.MediaColumns.MIME_TYPE, "application/octet-stream");
+        values.put(MediaStore.MediaColumns.DISPLAY_NAME, csv == null ? "VINS_scan_" + stamp + ".ply" : "VINS_pairs_" + stamp + ".csv");
+        values.put(MediaStore.MediaColumns.MIME_TYPE, csv == null ? "application/octet-stream" : "text/csv");
         values.put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/VINS");
         values.put(MediaStore.MediaColumns.IS_PENDING, 1);
         Uri uri = null;
@@ -340,14 +353,8 @@ public class JavaCameraActivity extends Activity {
                 }
                 try (BufferedWriter writer = new BufferedWriter(
                         new OutputStreamWriter(output, StandardCharsets.US_ASCII))) {
-                    writer.write("ply\nformat ascii 1.0\nelement vertex " + points.length / 6
-                            + "\nproperty float x\nproperty float y\nproperty float z"
-                            + "\nproperty uchar red\nproperty uchar green\nproperty uchar blue\nend_header\n");
-                    for (int i = 0; i < points.length; i += 6) {
-                        writer.write(points[i] + " " + points[i + 1] + " " + points[i + 2]
-                                + " " + (int) points[i + 3] + " " + (int) points[i + 4]
-                                + " " + (int) points[i + 5] + "\n");
-                    }
+                    if (csv != null) writer.write(csv);
+                    else ScanPly.write(writer, points, com.example.myapplication.BuildConfig.SCAN_SOURCES);
                 }
             }
             ContentValues published = new ContentValues();
@@ -412,6 +419,9 @@ public class JavaCameraActivity extends Activity {
             public void onOpened(CameraDevice camera) {
                 try {
                     vins.init(JavaCameraActivity.this, javaCamera.getCameraCharacteristics());
+                    runOnUiThread(() -> {
+                        if (resumed) updateMapCamera();
+                    });
                 } catch (CameraAccessException e) {
                     e.printStackTrace();
                 }
@@ -438,6 +448,10 @@ public class JavaCameraActivity extends Activity {
         mapDistance = 8f;
         unsubscribeFromLocationUpdates();
         javaCamera.close();
+        if (vins != null && vins.slamRecorder.isRecording()) {
+            vins.slamRecorder.stopRecord();
+            ((TextView) findViewById(R.id.record)).setText("录像");
+        }
         VinsUtils.shutdown();
         super.onPause();
     }

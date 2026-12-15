@@ -35,9 +35,20 @@ public class VinsUtils {
 
     public static void init(String configPath) {
         if (nativeReady) {
-            nativeInit(configPath);
+            nativeInit(configPath, com.example.myapplication.BuildConfig.SCAN_PAIRS);
         }
     }
+
+    static void startCameraPoseRecording() {
+        if (nativeReady) nativeStartCameraPoseRecording();
+    }
+
+    static double[] finishCameraPoseRecording() {
+        return nativeReady ? nativeFinishCameraPoseRecording() : new double[0];
+    }
+
+    private static native void nativeStartCameraPoseRecording();
+    private static native double[] nativeFinishCameraPoseRecording();
 
     public static void shutdown() {
         if (nativeReady) {
@@ -91,11 +102,11 @@ public class VinsUtils {
 
     private static native void nativeSetMapCamera(float azimuth, float elevation, float distance);
 
-    public static float[] getScanVertices() {
-        return nativeReady ? nativeGetScanVertices() : new float[0];
+    public static float[] getScanVertices(String[] csv) {
+        return nativeReady ? nativeGetScanVertices(com.example.myapplication.BuildConfig.SCAN_SOURCES, csv) : new float[0];
     }
 
-    private static native float[] nativeGetScanVertices();
+    private static native float[] nativeGetScanVertices(boolean sources, String[] csv);
 
     public static boolean isNativeReady() {
         return nativeReady;
@@ -106,7 +117,7 @@ public class VinsUtils {
                                                   long featurePreviewPtr);
     private static native void nativeRecvGPS(double timeSec, double latitude, double longitude, double altitude,
                                              double posAccuracy);
-    private static native void nativeInit(String configPath);
+    private static native void nativeInit(String configPath, boolean pairs);
     private static native void nativeShutdown();
     private static native float[] nativeGetLatestPosition();
     private static native float[] nativeGetLatestGPS();
