@@ -28,8 +28,8 @@ public class Vins implements SensorEventListener, LocationListener {
     private static final String TAG = Vins.class.getSimpleName();
     private String configPath;
     private long cameraTimestampsShiftWrtSensors = 0;
-    // Visual/gyro alignment measured on the target 2510DRK44C recording.
-    private static final long CAMERA_IMU_TIME_OFFSET_NANOS = 20_500_000L;
+    // Kalibr 2510DRK44C total camera-to-IMU offset, rounded to microseconds.
+    private static final long CAMERA_IMU_TIME_OFFSET_NANOS = 12_493_000L;
     private double sensorTimestampDalta = -1;
     public final SlamRecorder slamRecorder = new SlamRecorder();
 

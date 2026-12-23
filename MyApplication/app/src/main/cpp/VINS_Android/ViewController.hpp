@@ -115,6 +115,8 @@ typedef shared_ptr<IMG_MSG const> ImgConstPtr;
 //@end
 
 
+#include "OnlineExtrinsicUI.hpp"
+
 class ViewController {
 
 //@interface ViewController : UIViewController<CvVideoCameraDelegate,UITextViewDelegate>
@@ -240,6 +242,7 @@ private:
     FeatureTracker featuretracker;
 
     VINS vins;
+    OnlineExtrinsicUI onlineCalibration;
 
 // Store the fesature data processed by featuretracker
     queue<ImgConstPtr> img_msg_buf;
@@ -265,6 +268,8 @@ private:
     NSTimeInterval lateast_imu_time = -1;
 public:
     NSTimeInterval getLateast_imu_time() const;
+    void setOnlineCalibration(bool enabled) { onlineCalibration.enable(enabled); }
+    std::array<float,9> onlineCalibrationState() { return onlineCalibration.snapshot(); }
 
 
 private:

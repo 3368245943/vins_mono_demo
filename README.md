@@ -8,6 +8,22 @@ VINS 滑动窗口优化器，提供实时特征监测、轨迹建图、位姿显
 当前版本主要针对 Xiaomi `2510DRK44C`（device codename: `annibale`）调试。
 相机内参、相机与 IMU 外参以及时间偏移均与设备相关，移植到其他手机前必须重新标定。
 
+## 2026-12-23 · K90 联合标定测试版
+
+本分支采用固定的 Kalibr 空间外参和时间补偿。在线外参面板仅估计并显示旋转候选，不会覆盖运行参数。640×480 原始 REC 图像保留畸变，跟踪前按 K90Camera.hpp 的参数校正，再顺时针旋转。REC 时间戳已包含补偿，回放时不要重复添加。
+
+楼梯间同一录像的三个主机回放起点中，两组全程未重置，一组在 3.87 秒重置。静止录像冷启动未初始化，无法计算漂移。已安装到 K90，真机定位精度待验证。
+
+### 构建
+
+打开 MyApplication。首次构建需先生成 arm64 的 Ceres 静态库，仓库不含本机 obj 目录。将 ANDROID_NDK_HOME 指向本机 NDK，在仓库根目录执行
+
+```bash
+cd MyApplication
+(cd app/libs/VINS-Mobile-master/VINS_ThirdPartyLib/ceres-solver && "$ANDROID_NDK_HOME/ndk-build" NDK_PROJECT_PATH=. APP_BUILD_SCRIPT=jni/Android.mk NDK_APPLICATION_MK=jni/Application.mk NDK_OUT="$PWD/obj" -j2)
+bash gradlew :app:assembleDebug :app:testDebugUnitTest -PscanPairs=true -PscanSources=true -PrecStationary=true
+```
+
 ## 功能
 
 - Camera2 单目图像采集，固定横屏运行；
@@ -24,7 +40,7 @@ VINS 滑动窗口优化器，提供实时特征监测、轨迹建图、位姿显
   `uncalibrated_gyro` 的问题；
 - 对加速度和陀螺仪按时间戳插值配对，避免两个传感器时间戳不完全相等时丢失 IMU；
 - 保留加速度偏置在线估计，固定已校准陀螺仪偏置，降低静止时位置积分漂移；
-- 使用目标设备 Camera2 pose rotation 对应的相机外参和 `+20.5 ms` 相机/IMU 时间偏移；
+- 使用 K90 联合标定的相机外参和 `+12.493 ms` 相机/IMU 时间偏移；
 - 使用 640x480 相机输入并在 native 层统一旋转到 tracker 坐标；
 - 固定相机对焦到无穷远，避免自动对焦导致内参漂移；
 - native VINS 使用 `-O3`，减少高频日志和地图渲染复制，降低实时延迟；
@@ -46,13 +62,12 @@ VINS 滑动窗口优化器，提供实时特征监测、轨迹建图、位姿显
 
 - 相机输入固定为 640x480，并在 native 层顺时针旋转到 480x640 tracker 坐标；
 - 使用旋转后图像坐标对应的相机内参；
-- 根据 Camera2 `LENS_POSE_ROTATION` 确定 tracker-camera 到 device-IMU 的旋转为
-  `yaw=0 deg, pitch=0 deg, roll=180 deg`；
+- 跟踪相机到 IMU 的 ZYX 角为 −0.720056°、0.578880°、179.881329°，相机光心在 IMU 系为 (5.993, 11.787, −8.098) mm；
 - 使用校准陀螺仪数据，修正了把 `ASENSOR_TYPE_GYROSCOPE` 事件错误读取为
   `uncalibrated_gyro` union 字段的问题；
 - 缓存陀螺仪样本，并在相邻加速度样本之间按时间戳线性插值，避免快速俯仰时
   加速度和角速度错配；
-- 加入设备实测的相机/IMU固定时间偏移（当前为 `+20.5 ms`）；
+- 加入设备实测的相机/IMU固定时间偏移（当前为 `+12.493 ms`）；
 - 固定已校准陀螺仪偏置，同时保留加速度偏置在线估计，避免静止误差被持续积分。
 
 ### 稳定性与性能
@@ -89,7 +104,7 @@ IMU噪声和偏置模型。参数不匹配通常表现为转动时位置快速�
 ## 开源来源与引用
 
 核心算法来自 VINS-Mobile，并沿用其 GPLv3 许可证。完整第三方清单和许可证位置见
-[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。上游许可证原文保留在
+[THIRD_PARTY_NOTICES.md](MyApplication/THIRD_PARTY_NOTICES.md)。上游许可证原文保留在
 `app/libs/VINS-Mobile-master/LICENSE`。
 
 学术使用请引用 VINS-Mobile/VINS-Mono 相关论文：

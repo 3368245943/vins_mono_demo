@@ -1,3 +1,4 @@
+#include "K90Camera.hpp"
 //
 //  global_param.cpp
 //  VINS_ios
@@ -147,13 +148,11 @@ bool setGlobalParam(DeviceType device)
             return true;
             break;
         case Mix2:
-            // Camera2 intrinsic calibration for the target 2510DRK44C main camera.
-            // The 4096x3072 active array is scaled to 640x480, then rotated clockwise
-            // before reaching the tracker as a 480x640 image.
-            FOCUS_LENGTH_X = 439.0891;
-            FOCUS_LENGTH_Y = 439.0941;
-            PX = 257.0006;
-            PY = 310.1405;
+            // Rectified REC pixels rotated clockwise: (479-v, u).
+            FOCUS_LENGTH_X = k90::fy;
+            FOCUS_LENGTH_Y = k90::fx;
+            PX = 479.0 - k90::cy;
+            PY = k90::cx;
 
             // This device needs about 55 ms just to complete the first Ceres
             // With the estimator compiled at -O3, tracking solves in roughly
@@ -162,22 +161,15 @@ bool setGlobalParam(DeviceType device)
             SOLVER_TIME = 0.06;
             FREQ = 3;
 
-            // No camera-to-gyroscope translation is published by this device.  Do not
-            // reuse the unrelated iPhone calibration that previously lived here.
-            TIC_X = 0.0;
-            TIC_Y = 0.0;
-            TIC_Z = 0.0;
-
-            // CameraCharacteristics reports LENS_POSE_ROTATION
-            // [-0.707107, 0.707107, 0, 0] (x,y,z,w) for the main camera.
-            // After the clockwise image rotation performed in android_wrapper,
-            // the tracker-camera to device-IMU rotation is exactly Rx(180 deg).
-            // The previous hand-eye result contained a spurious 10.2 degree
-            // pitch, which projected gravity into horizontal acceleration as
-            // soon as the phone rotated.
-            RIC_y = 0.0;
-            RIC_p = 0.0;
-            RIC_r = 180.0;
+            // K90 Kalibr 2026-12-23: invert T_cam_imu, then undo the
+            // clockwise JPEG-to-tracker rotation on the camera axes.
+            // Camera center in IMU coordinates (m), then ZYX angles (deg).
+            TIC_X = 0.005993467942951189;
+            TIC_Y = 0.01178747726162124;
+            TIC_Z = -0.00809830391512315;
+            RIC_y = -0.7200559954452457;
+            RIC_p = 0.5788801309510204;
+            RIC_r = 179.8813286270434;
             return true;
             break;
         case unDefine:

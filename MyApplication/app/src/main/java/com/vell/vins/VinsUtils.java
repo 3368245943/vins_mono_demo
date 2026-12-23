@@ -50,6 +50,17 @@ public class VinsUtils {
     private static native void nativeStartCameraPoseRecording();
     private static native double[] nativeFinishCameraPoseRecording();
 
+    public static boolean setOnlineCalibration(boolean enabled) {
+        return nativeReady && nativeSetOnlineCalibration(enabled);
+    }
+
+    public static float[] getOnlineCalibration() {
+        return nativeReady ? nativeGetOnlineCalibration() : null;
+    }
+
+    private static native boolean nativeSetOnlineCalibration(boolean enabled);
+    private static native float[] nativeGetOnlineCalibration();
+
     public static void shutdown() {
         if (nativeReady) {
             nativeShutdown();

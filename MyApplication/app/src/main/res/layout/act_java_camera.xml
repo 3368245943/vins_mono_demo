@@ -55,6 +55,26 @@
             android:contentDescription="@string/vins_camera_preview"
             android:padding="1dp"
             android:scaleType="fitCenter" />
+        <TextView
+            android:id="@+id/online_calibration"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:minHeight="38dp"
+            android:layout_marginTop="8dp"
+            android:background="@drawable/vins_control"
+            android:gravity="center"
+            android:text="外参在线估计"
+            android:textColor="#FFFFFF"
+            android:textSize="12sp" />
+
+        <TextView
+            android:id="@+id/online_calibration_status"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="6dp"
+            android:visibility="gone"
+            android:textColor="#BCDFFF"
+            android:textSize="11sp" />
     </LinearLayout>
 
     <LinearLayout

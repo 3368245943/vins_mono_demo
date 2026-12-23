@@ -1,3 +1,4 @@
+#include "Rectify.hpp"
 //
 // Created by vell on 19-2-23.
 //
@@ -32,7 +33,8 @@ Java_com_vell_vins_VinsUtils_nativeRecvImage(JNIEnv *env, jclass type, jdouble t
         cv::Mat &cameraFrame = *(cv::Mat *) rgbaPtr;
         Mat rotatedCameraFrame;
         Mat rotatedFeaturePreview;
-        cv::rotate(cameraFrame, rotatedCameraFrame, cv::ROTATE_90_CLOCKWISE);
+        if (cameraFrame.size() != cv::Size(640,480)) return JNI_FALSE;
+        cv::rotate(k90::rectify(cameraFrame), rotatedCameraFrame, cv::ROTATE_90_CLOCKWISE);
         viewControllerGlobal->processImage(rotatedCameraFrame, timeS, false, renderPreview,
                                            featurePreviewPtr != 0 ? &rotatedFeaturePreview : nullptr);
         if (featurePreviewPtr != 0 && !rotatedFeaturePreview.empty()) {
@@ -286,4 +288,21 @@ Java_com_vell_vins_VinsUtils_nativeSetMapCamera(JNIEnv *, jclass, jfloat azimuth
         viewControllerGlobal->virtualCamElevation = elevation;
         viewControllerGlobal->virtualCamDistance = distance;
     }
+}
+
+extern "C" JNIEXPORT jboolean JNICALL
+Java_com_vell_vins_VinsUtils_nativeSetOnlineCalibration(JNIEnv*, jclass, jboolean enable) {
+    std::lock_guard<std::mutex> lock(lifecycleMutex);
+    if (!inited) return JNI_FALSE;
+    viewControllerGlobal->setOnlineCalibration(enable == JNI_TRUE);
+    return JNI_TRUE;
+}
+
+extern "C" JNIEXPORT jfloatArray JNICALL
+Java_com_vell_vins_VinsUtils_nativeGetOnlineCalibration(JNIEnv* env, jclass) {
+    std::lock_guard<std::mutex> lock(lifecycleMutex);
+    const std::array<float,9> v = inited ? viewControllerGlobal->onlineCalibrationState() : std::array<float,9>{};
+    auto ret = env->NewFloatArray(static_cast<jsize>(v.size()));
+    if(ret)env->SetFloatArrayRegion(ret,0,static_cast<jsize>(v.size()),v.data());
+    return ret;
 }

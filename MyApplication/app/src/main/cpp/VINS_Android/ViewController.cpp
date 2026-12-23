@@ -949,6 +949,8 @@ void ViewController::process() {
         double header = img_msg->header;
         TS(process_image);
         const bool was_tracking = vins.solver_flag == VINS::NON_LINEAR;
+        onlineCalibration.feed(header, image, measurement.first, vins.ric,
+            was_tracking ? Eigen::Vector3d(vins.Bgs[WINDOW_SIZE-1]) : Eigen::Vector3d::Zero());
         if (audit.enabled) {
             std::lock_guard<std::mutex> guard(m_render_feedback);
             const bool valid=was_tracking && vins.scan_tracking_reliable && current_time==header;
@@ -1008,6 +1010,7 @@ void ViewController::process() {
                 std::lock_guard<std::mutex> render_lock(m_render_feedback);
                 scan_tracking_paused = render_map_ready;
                 if (was_tracking) {
+                    onlineCalibration.resetIfEnabled();
                     for (const ScanPoint &point : scan_points) {
                         if (point.epoch == scan_epoch) {
                             const auto &transform = scan_transforms.at(point.epoch);

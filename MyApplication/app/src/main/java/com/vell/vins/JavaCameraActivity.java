@@ -73,6 +73,7 @@ public class JavaCameraActivity extends Activity {
     private Handler sensorProcessingHandler;
     private JavaCamera javaCamera;
     private Vins vins;
+    private volatile boolean calibrationOn;
     private boolean resumed;
     private boolean locationSubscribed;
     private GnssStatus.Callback gnssCallback;
@@ -157,6 +158,7 @@ public class JavaCameraActivity extends Activity {
 
             if (updatePreview) {
                 final boolean tracking = VinsUtils.initSucess();
+                final float[] calibration = calibrationOn ? VinsUtils.getOnlineCalibration() : null;
                 final int initProgress = VinsUtils.getInitProgress();
                 final int initFailures = VinsUtils.getInitFailureCount();
                 final float[] pos = tracking ? VinsUtils.getLatestPosition() : null;
@@ -164,6 +166,8 @@ public class JavaCameraActivity extends Activity {
                 runOnUiThread(new Runnable() {
                     @Override
                     public void run() {
+                        if (calibrationOn && calibration != null && calibration.length == 9)
+                            showCalibration(calibration);
                         showingMap = mapRendered;
                         if (mapRendered) {
                             ((ImageView) findViewById(R.id.java_camera_view)).setImageBitmap(originBitmap);
@@ -239,6 +243,18 @@ public class JavaCameraActivity extends Activity {
             }
         });
         findViewById(R.id.export_scan).setOnClickListener(this::exportScan);
+        findViewById(R.id.online_calibration).setOnClickListener(v -> {
+            TextView status = findViewById(R.id.online_calibration_status);
+            if (!VinsUtils.setOnlineCalibration(!calibrationOn)) {
+                status.setVisibility(View.VISIBLE);
+                status.setText("相机尚未就绪");
+                return;
+            }
+            calibrationOn = !calibrationOn;
+            ((TextView)v).setText(calibrationOn ? "结束外参估计" : "外参在线估计");
+            status.setVisibility(calibrationOn ? View.VISIBLE : View.GONE);
+            if (calibrationOn) status.setText("转动手机，屏幕或背景保持不动");
+        });
         vins = new Vins();
 
         subscribeToImuUpdates(vins, SensorManager.SENSOR_DELAY_FASTEST);
@@ -376,6 +392,24 @@ public class JavaCameraActivity extends Activity {
         }
     }
 
+    private void showCalibration(float[] data) {
+        TextView status = findViewById(R.id.online_calibration_status);
+        int count = (int)data[1];
+        String detail;
+        switch ((int)data[0]) {
+            case 0: detail = "外参估计未启动"; break;
+            case 2: detail = "画面跟踪不稳或与 IMU 不符"; break;
+            case 3: detail = "正在收集有效转动"; break;
+            case 4: detail = "转动方向太单一，换一个方向"; break;
+            case 5: detail = "候选不一致，保留现用旋转"; break;
+            case 6: detail = String.format(Locale.US,
+                    "发现旋转候选 %.1f°\n验证误差 %.2f° → %.2f°\n尚未应用", data[2], data[3], data[4]); break;
+            case 7: detail = "候选无明显改善，保留现值"; break;
+            default: detail = "转动手机，屏幕或背景保持不动";
+        }
+        status.setText(detail + "\n有效片段 " + count + "（至少 15）\n平移外参未估计");
+    }
+
     private void applySystemBarInsets() {
         final View root = findViewById(android.R.id.content);
         root.setOnApplyWindowInsetsListener(new View.OnApplyWindowInsetsListener() {
@@ -441,6 +475,12 @@ public class JavaCameraActivity extends Activity {
 
     @Override
     protected void onPause() {
+        if (calibrationOn) {
+            VinsUtils.setOnlineCalibration(false);
+            calibrationOn = false;
+            ((TextView)findViewById(R.id.online_calibration)).setText("外参在线估计");
+            findViewById(R.id.online_calibration_status).setVisibility(View.GONE);
+        }
         resumed = false;
         showingMap = false;
         mapAzimuth = 45f;
